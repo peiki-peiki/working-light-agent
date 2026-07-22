@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+.worktrees/
 .DS_Store
 *.log
 release/
