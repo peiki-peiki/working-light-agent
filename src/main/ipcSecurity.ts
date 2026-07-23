@@ -37,7 +37,12 @@ function isExpectedRendererUrl(url: string, devServerUrl?: string): boolean {
   if (parsed.protocol !== "file:") {
     return false;
   }
-  const pathname = decodeURIComponent(parsed.pathname).replace(/\/{2,}/g, "/");
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(parsed.pathname).replace(/\/{2,}/g, "/");
+  } catch {
+    return false;
+  }
   return /(?:^|\/)dist\/renderer\/(?:index|settings)\.html$/.test(pathname);
 }
 
