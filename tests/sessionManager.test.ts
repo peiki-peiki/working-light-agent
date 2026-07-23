@@ -170,8 +170,11 @@ describe("SessionManager", () => {
     expect(harness.store.setThreadId).toHaveBeenCalledWith("chat-a", undefined);
     expect(harness.manager.getSnapshot("chat-a")).toEqual({ queued: 0 });
     expect(harness.messenger.updateCard).toHaveBeenCalled();
+    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("done", expect.stringContaining("重置"));
+    const stateCallsAfterReset = vi.mocked(harness.stateSink.setCodexState).mock.calls.length;
 
     await harness.emit({ type: "completed", threadId: "thread-old", turnId: "turn-thread-old" });
+    expect(harness.stateSink.setCodexState).toHaveBeenCalledTimes(stateCallsAfterReset);
     await harness.manager.handleMessage(harness.message("chat-a", "after-reset", "m4"));
 
     expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual([
@@ -322,6 +325,18 @@ describe("SessionManager", () => {
     expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual([
       "first", "second", "third"
     ]);
+  });
+
+  it("preserves the terminal state when a queued item loses its binding", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    await harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
+    await harness.manager.handleMessage(harness.message("chat-a", "queued", "m2"));
+    delete harness.bindings["chat-a"];
+
+    await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
+
+    expect(harness.manager.getSnapshot("chat-a")).toEqual({ queued: 0 });
+    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("done", "飞书托管任务完成");
   });
 
   it("deduplicates inbound messages before any work", async () => {

@@ -258,31 +258,33 @@ export class SessionManager {
 
   private async failToStart(chatId: string, session: ChatSession, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
+    const terminalMessage = `飞书托管任务失败：${message}`;
     await this.options.messenger.sendText(chatId, `Codex 任务启动失败：${message}`);
     session.active = undefined;
     session.pendingInteraction = undefined;
     if (session.queue.length > 0) {
-      await this.startNext(chatId, session);
+      await this.startNext(chatId, session, "error", terminalMessage);
       return;
     }
-    if ([...this.sessions.values()].some((candidate) => candidate.active)) {
-      await this.options.stateSink.setCodexState("working", "其他飞书托管任务仍在执行");
-    } else {
-      await this.options.stateSink.setCodexState("error", `飞书托管任务失败：${message}`);
-    }
+    await this.finishManagedState("error", terminalMessage);
   }
 
-  private async startNext(chatId: string, session: ChatSession): Promise<void> {
+  private async startNext(
+    chatId: string,
+    session: ChatSession,
+    terminalState: "done" | "error",
+    terminalMessage: string
+  ): Promise<void> {
     const next = session.queue.shift();
     if (!next) {
-      await this.updateAggregateState("飞书托管任务已结束");
+      await this.finishManagedState(terminalState, terminalMessage);
       return;
     }
     const binding = await this.readBinding(chatId);
     if (!binding) {
       await this.options.messenger.sendText(chatId, "群绑定已移除，排队任务未执行。");
       session.queue = [];
-      await this.updateAggregateState("飞书托管任务已结束");
+      await this.finishManagedState(terminalState, terminalMessage);
       return;
     }
     await this.startWork(chatId, session, binding, next);
@@ -324,6 +326,7 @@ export class SessionManager {
     }
     await this.options.store.setThreadId(chatId, undefined);
     await this.refreshBindingFingerprint(chatId, session);
+    if (active) await this.finishManagedState("done", "飞书托管会话已重置");
     await this.options.messenger.sendText(
       chatId,
       `已清除旧会话${removed > 0 ? `及 ${removed} 条排队任务` : ""}，下一条任务将创建新 thread。`
@@ -527,17 +530,26 @@ export class SessionManager {
     if (event.type === "completed") await this.options.messenger.sendText(chatId, "Codex 任务已完成。");
     else await this.options.messenger.sendText(chatId, `Codex 任务失败：${event.message}`);
     if (session.queue.length > 0) {
-      await this.startNext(chatId, session);
-      return;
-    }
-    if ([...this.sessions.values()].some((candidate) => candidate.active)) {
-      await this.options.stateSink.setCodexState("working", "其他飞书托管任务仍在执行");
-    } else {
-      await this.options.stateSink.setCodexState(
+      await this.startNext(
+        chatId,
+        session,
         event.type === "completed" ? "done" : "error",
         event.type === "completed" ? "飞书托管任务完成" : `飞书托管任务失败：${event.message}`
       );
+      return;
     }
+    await this.finishManagedState(
+      event.type === "completed" ? "done" : "error",
+      event.type === "completed" ? "飞书托管任务完成" : `飞书托管任务失败：${event.message}`
+    );
+  }
+
+  private async finishManagedState(state: "done" | "error", message: string): Promise<void> {
+    if ([...this.sessions.values()].some((session) => session.active)) {
+      await this.options.stateSink.setCodexState("working", "其他飞书托管任务仍在执行");
+      return;
+    }
+    await this.options.stateSink.setCodexState(state, message);
   }
 
   private async updateAggregateState(message: string): Promise<void> {
