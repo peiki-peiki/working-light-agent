@@ -11,7 +11,7 @@ import type {
 interface FeishuApiResult {
   code?: number;
   msg?: string;
-  data?: { message_id?: string; name?: string };
+  data?: { message_id?: string; name?: string; app_name?: string; bot_name?: string };
 }
 
 interface FeishuMessageCreatePayload {
@@ -207,13 +207,14 @@ export class FeishuClient {
     this.setStatus({ state: "disabled" });
   }
 
-  async testConnection(credentials: FeishuCredentialInput): Promise<void> {
+  async testConnection(credentials: FeishuCredentialInput): Promise<string> {
     assertCredentials(credentials);
     const client = this.dependencies.createApiClient(credentials);
     const result = await client.authenticate({
       data: { app_id: credentials.appId, app_secret: credentials.appSecret }
     });
     assertApiSuccess(result, "Feishu authentication");
+    return result.data?.app_name ?? result.data?.bot_name ?? result.data?.name ?? credentials.appId;
   }
 
   async sendText(chatId: string, text: string): Promise<string> {

@@ -42,7 +42,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
   const feishu = {
     start: vi.fn(async () => { calls.push("feishu:start"); }),
     stop: vi.fn(async () => { calls.push("feishu:stop"); }),
-    testConnection: vi.fn(async () => undefined),
+    testConnection: vi.fn(async () => "测试机器人"),
     sendText: vi.fn(),
     sendCard: vi.fn(),
     updateCard: vi.fn(),
@@ -66,6 +66,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     dispose: vi.fn()
   };
   let capturedStateSink: Parameters<IntegrationServiceDependencies["createSessionManager"]>[0]["stateSink"] | undefined;
+  let capturedStore: Parameters<IntegrationServiceDependencies["createSessionManager"]>[0]["store"] | undefined;
   const integrationStore = {
     readPreferences: vi.fn(async () => preferences),
     writePreferences: vi.fn(async (next: IntegrationPreferences) => { preferences = next; }),
@@ -95,6 +96,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     createFeishuClient: vi.fn(() => feishu),
     createSessionManager: vi.fn((options) => {
       capturedStateSink = options.stateSink;
+      capturedStore = options.store;
       return manager;
     }),
     validateBoundDirectory,
@@ -107,6 +109,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     get preferences() { return preferences; },
     get bindings() { return bindings; },
     get stateSink() { return capturedStateSink; }
+    ,get sessionStore() { return capturedStore; }
   };
 }
 
@@ -196,6 +199,71 @@ describe("IntegrationService", () => {
     ]);
   });
 
+  it("restores old preferences and runtime when a replacement startup fails", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:old"
+    });
+    await harness.service.start();
+    harness.feishu.start.mockRejectedValueOnce(new Error("replacement failed"));
+
+    await expect(harness.service.applyPreferences({
+      enabled: true,
+      appId: "cli_1111111111111111",
+      appSecret: "new-secret",
+      allowedDirectories: [],
+      codex: DEFAULT_INTEGRATION_PREFERENCES.codex
+    })).rejects.toThrow("replacement failed");
+
+    expect(harness.preferences).toMatchObject({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:old"
+    });
+    expect(harness.integrationStore.writePreferences).toHaveBeenLastCalledWith(expect.objectContaining({
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:old"
+    }));
+    expect(harness.codex.start).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not start an old disabled runtime during rollback", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:old"
+    });
+    harness.feishu.start.mockRejectedValueOnce(new Error("replacement failed"));
+
+    await expect(harness.service.applyPreferences({
+      enabled: true,
+      appId: "cli_1111111111111111",
+      appSecret: "new-secret",
+      allowedDirectories: [],
+      codex: DEFAULT_INTEGRATION_PREFERENCES.codex
+    })).rejects.toThrow("replacement failed");
+
+    expect(harness.codex.start).toHaveBeenCalledOnce();
+  });
+
+  it("revalidates bindings through the SessionManager store gate", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret",
+      allowedDirectories: ["/allowed"]
+    });
+    harness.bindings.bindings["chat-a"] = {
+      chatId: "chat-a", chatName: "A", workDir: "/repo", updatedAt: 1
+    };
+    await harness.service.start();
+    harness.validateBoundDirectory.mockRejectedValueOnce(new Error("目录已失效"));
+
+    await expect(harness.sessionStore?.readBindings()).rejects.toThrow("目录已失效");
+    expect(harness.validateBoundDirectory).toHaveBeenCalledWith("/repo", ["/allowed"]);
+  });
+
   it("keeps the encrypted secret when an empty secret is applied", async () => {
     const harness = createHarness({ encryptedAppSecret: "encrypted:existing" });
     await harness.service.applyPreferences({
@@ -222,6 +290,18 @@ describe("IntegrationService", () => {
     expect(harness.integrationStore.writePreferences).not.toHaveBeenCalled();
   });
 
+  it("refuses first-time enabled preferences without a secret before persisting", async () => {
+    const harness = createHarness();
+    await expect(harness.service.applyPreferences({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      appSecret: "",
+      allowedDirectories: [],
+      codex: DEFAULT_INTEGRATION_PREFERENCES.codex
+    })).rejects.toThrow("密钥");
+    expect(harness.integrationStore.writePreferences).not.toHaveBeenCalled();
+  });
+
   it("stops idempotently and removes subscriptions", async () => {
     const harness = createHarness({
       enabled: true,
@@ -242,9 +322,17 @@ describe("IntegrationService", () => {
       encryptedAppSecret: "encrypted:running"
     });
     await harness.service.start();
-    await harness.service.testFeishu({ appId: "cli_1111111111111111", appSecret: "temporary" });
+    const temporaryFeishu = {
+      testConnection: vi.fn(async () => "临时机器人"),
+      stop: vi.fn(async () => undefined)
+    };
+    harness.dependencies.createFeishuClient.mockReturnValueOnce(temporaryFeishu as never);
+    await expect(harness.service.testFeishu({ appId: "cli_1111111111111111", appSecret: "temporary" }))
+      .resolves.toEqual({ botName: "临时机器人" });
+    expect(temporaryFeishu.stop).toHaveBeenCalledOnce();
+    expect(harness.feishu.stop).not.toHaveBeenCalled();
     expect(harness.dependencies.createFeishuClient).toHaveBeenCalledTimes(2);
-    expect(harness.feishu.testConnection).toHaveBeenCalledWith({
+    expect(temporaryFeishu.testConnection).toHaveBeenCalledWith({
       appId: "cli_1111111111111111",
       appSecret: "temporary"
     });
@@ -285,6 +373,25 @@ describe("IntegrationService", () => {
     await harness.stateSink?.setCodexState("done", "stale", { owner: "feishu", generation: 1 });
     expect(harness.appStore.updateAgentState).toHaveBeenCalledTimes(1);
     expect(harness.appStore.updateAgentState).toHaveBeenCalledWith("codex", "working", "new");
+  });
+
+  it("does not flush queued state writes after stop invalidates their owner", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    });
+    await harness.service.start();
+    const gate = deferred();
+    harness.appStore.updateAgentState.mockImplementationOnce(async () => gate.promise);
+    const first = harness.stateSink?.setCodexState("working", "first", { owner: "feishu", generation: 1 });
+    const second = harness.stateSink?.setCodexState("done", "second", { owner: "feishu", generation: 2 });
+    await Promise.resolve();
+    await harness.service.stop();
+    gate.resolve();
+    await Promise.all([first, second]);
+
+    expect(harness.appStore.updateAgentState).toHaveBeenCalledTimes(1);
   });
 
   it("invalidates the previous managed-state owner across restarts", async () => {

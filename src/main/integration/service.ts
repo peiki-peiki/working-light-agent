@@ -2,6 +2,7 @@ import type { AgentState } from "../../shared/state";
 import type { Store } from "../../shared/store";
 import type {
   ChatBinding,
+  ChatBindings,
   FeishuCredentialInput,
   IntegrationPreferences,
   IntegrationPreferencesInput,
@@ -11,7 +12,7 @@ import type {
 import type { IntegrationStore } from "../../shared/integrationStore";
 import { validateBoundDirectory } from "../../shared/pathPolicy";
 import { CodexAppServerClient } from "../codex/appServerClient";
-import type { CodexSessionPort, ManagedStateSink, SessionManagerOptions } from "./types";
+import type { CodexSessionPort, ManagedStateSink, SessionManagerOptions, SessionStorePort } from "./types";
 import type {
   FeishuCardAction,
   FeishuConnectionStatus,
@@ -29,7 +30,7 @@ interface CodexServicePort extends CodexSessionPort {
 interface FeishuServicePort {
   start(credentials: FeishuCredentialInput): Promise<void>;
   stop(): Promise<void>;
-  testConnection(credentials: FeishuCredentialInput): Promise<void>;
+  testConnection(credentials: FeishuCredentialInput): Promise<string>;
   sendText: SessionManagerOptions["messenger"]["sendText"];
   sendCard: SessionManagerOptions["messenger"]["sendCard"];
   updateCard: SessionManagerOptions["messenger"]["updateCard"];
@@ -94,6 +95,7 @@ export class IntegrationService {
   private nextManagedStateEpoch = 0;
   private activeManagedStateEpoch?: number;
   private managedStateGeneration = 0;
+  private managedStateQueue: Promise<void> = Promise.resolve();
   private status: IntegrationStatus = {
     connection: "disabled",
     codexRunning: false,
@@ -123,6 +125,9 @@ export class IntegrationService {
       if (input.enabled && !this.dependencies.secretStore.isEncryptionAvailable()) {
         throw new Error("安全存储不可用，无法启用飞书集成");
       }
+      if (input.enabled && !input.appSecret && !current.encryptedAppSecret) {
+        throw new Error("飞书应用密钥尚未配置");
+      }
       const encryptedAppSecret = input.appSecret
         ? this.dependencies.secretStore.encryptString(input.appSecret)
         : current.encryptedAppSecret;
@@ -135,9 +140,19 @@ export class IntegrationService {
         codex: { ...input.codex, sandbox: "workspace-write" }
       };
       if (!preferencesEqual(current, next)) {
-        await this.dependencies.integrationStore.writePreferences(next);
-        await this.stopInternal();
-        await this.startInternal(next);
+        const wasRunning = this.runtime !== undefined;
+        try {
+          await this.dependencies.integrationStore.writePreferences(next);
+          await this.stopInternal();
+          await this.startInternal(next);
+        } catch (error: unknown) {
+          try { await this.dependencies.integrationStore.writePreferences(current); } catch {}
+          await this.stopInternal();
+          if (wasRunning) {
+            try { await this.startInternal(current); } catch {}
+          }
+          throw error;
+        }
       }
       return this.getStatusInternal(next);
     });
@@ -147,9 +162,14 @@ export class IntegrationService {
     return this.enqueue(() => this.getStatusInternal());
   }
 
-  async testFeishu(credentials: FeishuCredentialInput): Promise<void> {
+  async testFeishu(credentials: FeishuCredentialInput): Promise<{ botName: string }> {
     const temporaryClient = this.dependencies.createFeishuClient();
-    await temporaryClient.testConnection(credentials);
+    try {
+      const botName = await temporaryClient.testConnection(credentials);
+      return { botName };
+    } finally {
+      try { await temporaryClient.stop(); } catch {}
+    }
   }
 
   bindChat(input: BindChatInput): Promise<ChatBinding> {
@@ -224,16 +244,18 @@ export class IntegrationService {
       manager = this.dependencies.createSessionManager({
         codex,
         messenger: feishu,
-        store: this.dependencies.integrationStore,
+        store: this.createValidatedSessionStore(),
         stateSink: this.createManagedStateSink(managedStateEpoch),
         ...(current.codex.model ? { model: current.codex.model } : {}),
         reasoningEffort: current.codex.reasoningEffort
       });
-      subscriptions.push(
-        feishu.onMessage((message) => { void manager?.handleMessage(message).catch(() => undefined); }),
-        feishu.onCardAction((action) => { void manager?.handleCardAction(action).catch(() => undefined); }),
-        feishu.onStatus((next) => this.applyFeishuStatus(generation, next))
-      );
+      subscriptions.push(feishu.onMessage((message) => {
+        void manager?.handleMessage(message).catch(() => undefined);
+      }));
+      subscriptions.push(feishu.onCardAction((action) => {
+        void manager?.handleCardAction(action).catch(() => undefined);
+      }));
+      subscriptions.push(feishu.onStatus((next) => this.applyFeishuStatus(generation, next)));
       await feishu.start({ appId: current.appId, appSecret });
       this.runtime = { codex, feishu, manager, subscriptions };
     } catch (error: unknown) {
@@ -280,11 +302,35 @@ export class IntegrationService {
   private createManagedStateSink(epoch: number): ManagedStateSink {
     return {
       setCodexState: async (state, message, ownership) => {
-        if (ownership.owner !== "feishu" || epoch !== this.activeManagedStateEpoch ||
-            ownership.generation < this.managedStateGeneration) return false;
-        this.managedStateGeneration = ownership.generation;
-        await this.dependencies.appStore.updateAgentState("codex", state, message);
-        return true;
+        const lifecycle = this.lifecycleGeneration;
+        const operation = this.managedStateQueue.then(async () => {
+          if (ownership.owner !== "feishu" || epoch !== this.activeManagedStateEpoch ||
+              lifecycle !== this.lifecycleGeneration || ownership.generation < this.managedStateGeneration) return false;
+          this.managedStateGeneration = ownership.generation;
+          await this.dependencies.appStore.updateAgentState("codex", state, message);
+          return epoch === this.activeManagedStateEpoch && lifecycle === this.lifecycleGeneration;
+        });
+        this.managedStateQueue = operation.then(() => undefined, () => undefined);
+        return operation;
+      }
+    };
+  }
+
+  private createValidatedSessionStore(): SessionStorePort {
+    const validateBindings = async (bindings: ChatBindings): Promise<ChatBindings> => {
+      const preferences = await this.dependencies.integrationStore.readPreferences();
+      await Promise.all(Object.values(bindings.bindings).map((binding) =>
+        this.dependencies.validateBoundDirectory(binding.workDir, preferences.allowedDirectories)));
+      return bindings;
+    };
+    return {
+      readBindings: async () => validateBindings(await this.dependencies.integrationStore.readBindings()),
+      setThreadId: (chatId, threadId) => this.dependencies.integrationStore.setThreadId(chatId, threadId),
+      markMessageSeen: (messageId, ttlMs) => this.dependencies.integrationStore.markMessageSeen(messageId, ttlMs),
+      saveBinding: async (binding) => {
+        const preferences = await this.dependencies.integrationStore.readPreferences();
+        await this.dependencies.validateBoundDirectory(binding.workDir, preferences.allowedDirectories);
+        await this.dependencies.integrationStore.saveBinding(binding);
       }
     };
   }

@@ -329,9 +329,23 @@ describe("FeishuClient", () => {
     const client = new FeishuClient(harness.dependencies);
     const legal = { appId: "cli_ABCDEF0123456789", appSecret: "secret" };
 
-    await client.testConnection(legal);
+    await expect(client.testConnection(legal)).resolves.toBe("cli_ABCDEF0123456789");
 
     expect(harness.dependencies.createApiClient).toHaveBeenCalledWith(legal);
+  });
+
+  it("returns the bot name from the authentication response", async () => {
+    const harness = createHarness();
+    const api = {
+      create: vi.fn(async () => ({ data: { message_id: "message-1" } })),
+      patch: vi.fn(async () => ({ code: 0 })),
+      authenticate: vi.fn(async () => ({ code: 0, data: { app_name: "研发助手" } })),
+      getChat: vi.fn(async () => ({ code: 0, data: { name: "研发群" } }))
+    };
+    harness.dependencies.createApiClient.mockReturnValueOnce(api);
+    const client = new FeishuClient(harness.dependencies);
+
+    await expect(client.testConnection(credentials)).resolves.toBe("研发助手");
   });
 
   it("uses the Feishu message create and patch APIs", async () => {
