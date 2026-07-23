@@ -134,24 +134,24 @@ export class SessionManager {
   }
 
   handleCodexEvent(event: CodexManagedEvent): Promise<void> {
-    const chatId = this.findEventChat(event);
-    if (!chatId) return Promise.resolve();
-    return this.serialize(chatId, async () => {
-      const session = this.sessions.get(chatId);
-      if (!session?.active || !this.matchesEvent(session, event)) return;
+    const target = this.findEventTarget(event);
+    if (!target) return Promise.resolve();
+    return this.serialize(target.chatId, async () => {
+      const session = this.sessions.get(target.chatId);
+      if (!session?.active || session.generation !== target.generation || !this.matchesEvent(session, event)) return;
       if (event.type === "text") {
-        await this.safeSendText(chatId, event.text);
+        await this.safeSendText(target.chatId, event.text);
         return;
       }
       if (event.type === "approval") {
-        await this.presentApproval(chatId, session, event);
+        await this.presentApproval(target.chatId, session, event);
         return;
       }
       if (event.type === "question") {
-        await this.presentQuestion(chatId, session, event);
+        await this.presentQuestion(target.chatId, session, event);
         return;
       }
-      await this.finishWork(chatId, session, event);
+      await this.finishWork(target.chatId, session, event);
     });
   }
 
@@ -166,6 +166,10 @@ export class SessionManager {
 
   getSessionCount(): number {
     return this.sessions.size;
+  }
+
+  getDebugCounts(): { sessions: number; bindingSnapshots: number } {
+    return { sessions: this.sessions.size, bindingSnapshots: this.bindingSnapshots.size };
   }
 
   rebind(binding: ChatBinding): Promise<void> {
@@ -431,9 +435,11 @@ export class SessionManager {
     await this.options.store.setThreadId(binding.chatId, binding.threadId);
   }
 
-  private findEventChat(event: CodexManagedEvent): string | undefined {
+  private findEventTarget(event: CodexManagedEvent): { chatId: string; generation: number } | undefined {
     for (const [chatId, session] of this.sessions) {
-      if (session.active && this.matchesEvent(session, event)) return chatId;
+      if (session.active && session.generation !== undefined && this.matchesEvent(session, event)) {
+        return { chatId, generation: session.generation };
+      }
     }
     return undefined;
   }
@@ -540,7 +546,13 @@ export class SessionManager {
       return;
     }
     interaction.resolved = true;
-    this.options.codex.resolveApproval(interaction.requestId, decision, interaction.approvalKind);
+    try {
+      this.options.codex.resolveApproval(interaction.requestId, decision, interaction.approvalKind);
+    } catch {
+      interaction.resolved = false;
+      await this.safeSendText(interaction.chatId, "提交失败，请重试。");
+      return;
+    }
     await this.resolveCard(interaction, action === "approve" ? "已同意" : "已拒绝");
     session.pendingInteraction = undefined;
     session.phase = "working";
@@ -551,9 +563,11 @@ export class SessionManager {
     const interaction = session.pendingInteraction;
     if (!interaction || interaction.kind !== "question") return;
     const waitingOther = interaction.waitingOtherQuestionId;
-    const unanswered = interaction.questions?.find((question) =>
-      !question.isSecret && !interaction.answers?.[question.id] &&
-      ((!question.options || question.options.length === 0) || question.id === waitingOther));
+    const unanswered = waitingOther
+      ? interaction.questions?.find((question) =>
+        question.id === waitingOther && !question.isSecret && !interaction.answers?.[question.id])
+      : interaction.questions?.find((question) =>
+        !question.isSecret && !interaction.answers?.[question.id] && (!question.options || question.options.length === 0));
     if (!unanswered) {
       const hasChoice = interaction.questions?.some((question) =>
         !question.isSecret && !interaction.answers?.[question.id] && question.options && question.options.length > 0);
@@ -563,7 +577,6 @@ export class SessionManager {
       );
       return;
     }
-    interaction.waitingOtherQuestionId = undefined;
     await this.answerQuestion(session, interaction, chatId, unanswered.id, value, "text");
   }
 
@@ -591,15 +604,25 @@ export class SessionManager {
       return;
     }
     const answers = interaction.answers ?? {};
+    const wasWaitingOther = interaction.waitingOtherQuestionId === questionId;
     answers[questionId] = [value];
     interaction.answers = answers;
     const complete = interaction.questions?.every(({ id, isSecret }) => !isSecret && answers[id] !== undefined) === true;
     if (!complete) {
+      if (wasWaitingOther) interaction.waitingOtherQuestionId = undefined;
       await this.safeSendText(chatId, "已记录该答案，请继续回答其余问题。");
       return;
     }
     interaction.resolved = true;
-    this.options.codex.resolveQuestion(interaction.requestId, answers, "question");
+    try {
+      this.options.codex.resolveQuestion(interaction.requestId, answers, "question");
+    } catch {
+      interaction.resolved = false;
+      delete answers[questionId];
+      await this.safeSendText(chatId, "提交失败，请重试。");
+      return;
+    }
+    if (wasWaitingOther) interaction.waitingOtherQuestionId = undefined;
     await this.resolveCard(interaction, "已回答");
     session.pendingInteraction = undefined;
     session.phase = "working";
@@ -670,7 +693,7 @@ export class SessionManager {
   private async finishManagedState(state: "done" | "error", message: string, generation?: number): Promise<void> {
     const activeSessions = [...this.sessions.values()].filter((session) => session.active && session.generation !== undefined);
     if (activeSessions.length > 0) {
-      const aggregateState = activeSessions.some((session) => session.phase === "working") ? "working" : "waiting";
+      const aggregateState = activeSessions.some((session) => session.phase === "waiting") ? "waiting" : "working";
       await this.safeSetManagedState(aggregateState, "其他飞书托管任务仍在执行", this.nextGeneration);
       return;
     }
@@ -680,7 +703,7 @@ export class SessionManager {
   private async updateAggregateState(message: string): Promise<void> {
     const activeSessions = [...this.sessions.values()].filter((session) => session.active && session.generation !== undefined);
     if (activeSessions.length === 0) return;
-    const state = activeSessions.some((session) => session.phase === "working") ? "working" : "waiting";
+    const state = activeSessions.some((session) => session.phase === "waiting") ? "waiting" : "working";
     await this.safeSetManagedState(state, message, this.nextGeneration);
   }
 
@@ -722,6 +745,7 @@ export class SessionManager {
     const session = this.sessions.get(chatId);
     if (session && !session.active && session.queue.length === 0 && !session.pendingInteraction) {
       this.sessions.delete(chatId);
+      this.bindingSnapshots.delete(chatId);
     }
   }
 }

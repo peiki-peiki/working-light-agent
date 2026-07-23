@@ -12,8 +12,9 @@ import type { ChatBinding } from "../src/shared/integration";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, reject, resolve };
 }
 
 function createHarness(initialBindings: ChatBinding[] = []) {
@@ -160,6 +161,26 @@ describe("SessionManager", () => {
     await pendingFirst;
   });
 
+  it("ignores an old failed event after a failed start is followed by a successor", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    const firstTurn = deferred<string>();
+    vi.mocked(harness.codex.startTurn)
+      .mockReturnValueOnce(firstTurn.promise)
+      .mockResolvedValueOnce("turn-successor");
+    const first = harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
+    while (vi.mocked(harness.codex.startTurn).mock.calls.length === 0) await Promise.resolve();
+
+    const successor = harness.manager.handleMessage(harness.message("chat-a", "successor", "m2"));
+    const oldFailure = harness.emit({ type: "failed", threadId: "thread-new", message: "old failure" });
+    firstTurn.reject(new Error("start failed"));
+    await Promise.all([first, successor, oldFailure]);
+
+    expect(harness.manager.getSnapshot("chat-a").activeTurnId).toBe("turn-successor");
+    expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual([
+      "first", "successor"
+    ]);
+  });
+
   it("supports status, safe new thread, and cancel", async () => {
     const harness = createHarness([binding("chat-a", { threadId: "thread-old" })]);
 
@@ -241,6 +262,27 @@ describe("SessionManager", () => {
     });
 
     expect(harness.codex.resolveApproval).toHaveBeenCalledWith(9, "cancel", "fileChange");
+  });
+
+  it("rolls back a failed approval submission so it can be retried", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
+    await harness.emit({
+      type: "approval", requestId: "approval-1", threadId: "thread-new", turnId: "turn-thread-new",
+      summary: "run", kind: "command", availableDecisions: ["accept", "decline"]
+    });
+    vi.mocked(harness.codex.resolveApproval).mockImplementationOnce(() => { throw new Error("transport closed"); });
+    const action: FeishuCardAction = {
+      chatId: "chat-a", senderId: "sender", interactionId: "interaction-1", action: "approve"
+    };
+
+    await harness.manager.handleCardAction(action);
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction?.resolved).toBe(false);
+    expect(harness.messenger.sendText).toHaveBeenCalledWith("chat-a", expect.stringContaining("提交失败"));
+    await harness.manager.handleCardAction(action);
+
+    expect(harness.codex.resolveApproval).toHaveBeenCalledTimes(2);
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction).toBeUndefined();
   });
 
   it("routes ordinary text to a pending non-secret question before queueing work", async () => {
@@ -360,7 +402,53 @@ describe("SessionManager", () => {
     expect(harness.codex.resolveQuestion).toHaveBeenCalledWith("other-1", { mode: ["custom"] }, "question");
   });
 
-  it("does not resume an old thread after the binding changes", async () => {
+  it("rolls back a failed question submission so it can be retried", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
+    await harness.emit({
+      type: "question", requestId: "question-1", threadId: "thread-new", turnId: "turn-thread-new",
+      prompt: "Mode?", questions: [
+        { id: "mode", prompt: "Mode?", isSecret: false, isOther: false, options: ["safe"] }
+      ]
+    });
+    vi.mocked(harness.codex.resolveQuestion).mockImplementationOnce(() => { throw new Error("transport closed"); });
+    const action: FeishuCardAction = {
+      chatId: "chat-a", senderId: "sender", interactionId: "interaction-1",
+      action: "answer", questionId: "mode", value: "safe"
+    };
+
+    await harness.manager.handleCardAction(action);
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction).toEqual(expect.objectContaining({
+      resolved: false,
+      answers: {}
+    }));
+    await harness.manager.handleCardAction(action);
+
+    expect(harness.codex.resolveQuestion).toHaveBeenCalledTimes(2);
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction).toBeUndefined();
+  });
+
+  it("routes free text to the exact question waiting for an Other answer", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
+    await harness.emit({
+      type: "question", requestId: "question-1", threadId: "thread-new", turnId: "turn-thread-new",
+      prompt: "Questions", questions: [
+        { id: "note", prompt: "Note?", isSecret: false, isOther: false },
+        { id: "mode", prompt: "Mode?", isSecret: false, isOther: true, options: ["safe"] }
+      ]
+    });
+    await harness.manager.handleCardAction({
+      chatId: "chat-a", senderId: "sender", interactionId: "interaction-1",
+      action: "answer", questionId: "mode", value: "其他"
+    });
+
+    await harness.manager.handleMessage(harness.message("chat-a", "custom mode", "m2"));
+
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction?.answers).toEqual({ mode: ["custom mode"] });
+  });
+
+  it("uses the persisted binding directly after an idle session is reclaimed", async () => {
     const harness = createHarness([binding("chat-a", { threadId: "thread-old" })]);
     await harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
     await harness.emit({ type: "completed", threadId: "thread-old", turnId: "turn-thread-old" });
@@ -370,8 +458,9 @@ describe("SessionManager", () => {
 
     await harness.manager.handleMessage(harness.message("chat-a", "second", "m2"));
 
-    expect(harness.store.setThreadId).toHaveBeenCalledWith("chat-a", undefined);
-    expect(harness.codex.startThread).toHaveBeenLastCalledWith({ cwd: "/repo/rebound", sandbox: "workspace-write" });
+    expect(harness.codex.resumeThread).toHaveBeenLastCalledWith({
+      threadId: "thread-old", cwd: "/repo/rebound", sandbox: "workspace-write"
+    });
   });
 
   it("starts the next queued item FIFO after completion or failure", async () => {
@@ -579,7 +668,7 @@ describe("SessionManager", () => {
 
     await harness.manager.handleMessage(harness.message("chat-b", "two", "m2"));
 
-    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("working", expect.any(String), {
+    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("waiting", expect.any(String), {
       owner: "feishu", generation: 2
     });
   });
@@ -644,5 +733,17 @@ describe("SessionManager", () => {
     await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
 
     expect(harness.manager.getSessionCount()).toBe(0);
+  });
+
+  it("reclaims binding snapshots together with many idle sessions", async () => {
+    const harness = createHarness(Array.from({ length: 20 }, (_, index) => binding(`chat-${index}`)));
+    for (let index = 0; index < 20; index += 1) {
+      vi.mocked(harness.codex.startThread).mockResolvedValueOnce(`thread-${index}`);
+      vi.mocked(harness.codex.startTurn).mockResolvedValueOnce(`turn-${index}`);
+      await harness.manager.handleMessage(harness.message(`chat-${index}`, "work", `m-${index}`));
+      await harness.emit({ type: "completed", threadId: `thread-${index}`, turnId: `turn-${index}` });
+    }
+
+    expect(harness.manager.getDebugCounts()).toEqual({ sessions: 0, bindingSnapshots: 0 });
   });
 });
