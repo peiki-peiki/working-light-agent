@@ -41,7 +41,7 @@ export class CodexAppServerClient {
   private readonly approvals = new Map<RpcId, PendingApproval>();
   private readonly questions = new Map<RpcId, PendingQuestion>();
   private readonly activeTurns = new Map<string, string>();
-  private readonly pendingTurnThreads = new Set<string>();
+  private readonly pendingTurns = new Map<number, string>();
   private readonly terminalTurns = new Set<string>();
   private child?: SpawnedProcessLike;
   private transport?: JsonRpcTransport;
@@ -50,6 +50,8 @@ export class CodexAppServerClient {
   private resolveStop?: () => void;
   private stopTimer?: NodeJS.Timeout;
   private generation = 0;
+  private nextPendingTurn = 1;
+  private terminationHandled = false;
 
   constructor(options: ClientOptions = {}) {
     this.spawnProcess = options.spawnProcess ?? ((command, args, spawnOptions) => spawn(command, [...args], spawnOptions));
@@ -62,6 +64,7 @@ export class CodexAppServerClient {
     if (this.transport && !this.starting) return Promise.resolve();
     if (this.starting) return this.starting;
     const generation = ++this.generation;
+    this.terminationHandled = false;
     this.terminalTurns.clear();
     const child = this.spawnProcess(this.executable, ["app-server", "--listen", "stdio://"], { shell: false });
     this.child = child;
@@ -81,7 +84,7 @@ export class CodexAppServerClient {
       child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
     }).catch((error: unknown) => {
       const reason = error instanceof Error ? error : new Error(String(error));
-      this.finalizeConnection(reason, generation, true);
+      this.beginTermination(reason, generation, true);
       throw reason;
     }).finally(() => {
       if (this.starting === initialization) this.starting = undefined;
@@ -92,17 +95,9 @@ export class CodexAppServerClient {
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
-    const child = this.child;
-    if (!child) return Promise.resolve();
-    const stopping = new Promise<void>((resolve) => { this.resolveStop = resolve; });
-    this.stopPromise = stopping;
-    child.kill("SIGTERM");
-    this.stopTimer = setTimeout(() => {
-      if (!child.kill("SIGKILL")) {
-        this.finalizeConnection(new Error("Codex app-server did not accept SIGKILL"), this.generation, false);
-      }
-    }, this.stopTimeoutMs);
-    return stopping;
+    if (!this.child) return Promise.resolve();
+    this.beginTermination(new Error("Codex app-server stopped"), this.generation, false);
+    return this.stopPromise ?? Promise.resolve();
   }
 
   async startThread(options: StartThreadOptions): Promise<string> {
@@ -126,7 +121,8 @@ export class CodexAppServerClient {
 
   async startTurn(options: StartTurnOptions): Promise<string> {
     const generation = this.generation;
-    this.pendingTurnThreads.add(options.threadId);
+    const pendingId = this.nextPendingTurn++;
+    this.pendingTurns.set(pendingId, options.threadId);
     try {
       const response = await this.requireTransport().request<unknown>("turn/start", {
         threadId: options.threadId, input: [{ type: "text", text: options.prompt }],
@@ -139,7 +135,7 @@ export class CodexAppServerClient {
       if (!this.terminalTurns.has(turnId)) this.activeTurns.set(turnId, options.threadId);
       return turnId;
     } finally {
-      if (generation === this.generation) this.pendingTurnThreads.delete(options.threadId);
+      this.pendingTurns.delete(pendingId);
     }
   }
 
@@ -216,7 +212,7 @@ export class CodexAppServerClient {
       if (status !== "completed" && status !== "interrupted" && status !== "failed") return;
       const turnId = params.turn.id;
       if (this.terminalTurns.has(turnId)) return;
-      this.terminalTurns.add(turnId);
+      this.markTerminal(turnId);
       this.activeTurns.delete(turnId);
       this.clearTurnRequests(params.threadId, turnId);
       const error = params.turn.error;
@@ -228,7 +224,7 @@ export class CodexAppServerClient {
     }
     if (method === "error" && isString(params.threadId) && isString(params.turnId) && params.willRetry === false &&
         isRecord(params.error) && isString(params.error.message) && !this.terminalTurns.has(params.turnId)) {
-      this.terminalTurns.add(params.turnId);
+      this.markTerminal(params.turnId);
       this.activeTurns.delete(params.turnId);
       this.clearTurnRequests(params.threadId, params.turnId);
       this.emit({ type: "failed", threadId: params.threadId, turnId: params.turnId, message: params.error.message });
@@ -258,8 +254,8 @@ export class CodexAppServerClient {
     }
     if (!Number.isInteger(params.startedAtMs)) { transport.respondError(id, -32602, `Invalid params for ${method}`); return; }
     const kind: ApprovalKind = method === "item/commandExecution/requestApproval" ? "command" : "fileChange";
-    const available = Array.isArray(params.availableDecisions) && params.availableDecisions.every(isDecision)
-      ? params.availableDecisions : ALL_DECISIONS;
+    const available = Array.isArray(params.availableDecisions)
+      ? params.availableDecisions.filter(isDecision) : ALL_DECISIONS;
     this.approvals.set(id, { kind, threadId: params.threadId, turnId: params.turnId, availableDecisions: available });
     const command = isString(params.command) ? params.command : undefined;
     const reason = isString(params.reason) ? params.reason : undefined;
@@ -273,14 +269,16 @@ export class CodexAppServerClient {
     const result: ManagedQuestion[] = [];
     for (const item of value) {
       if (!isRecord(item) || !isString(item.id) || !isString(item.header) || !isString(item.question) ||
-          (item.isSecret !== undefined && typeof item.isSecret !== "boolean")) return undefined;
+          (item.isSecret !== undefined && typeof item.isSecret !== "boolean") ||
+          (item.isOther !== undefined && typeof item.isOther !== "boolean")) return undefined;
       let options: string[] | undefined;
       if (item.options !== undefined && item.options !== null) {
         if (!Array.isArray(item.options) || !item.options.every((option) =>
           isRecord(option) && isString(option.label) && isString(option.description))) return undefined;
         options = item.options.map((option) => (option as Record<string, unknown>).label as string);
       }
-      result.push({ id: item.id, prompt: item.question, ...(options?.length ? { options } : {}), isSecret: item.isSecret === true });
+      result.push({ id: item.id, prompt: item.question, ...(options?.length ? { options } : {}),
+        isSecret: item.isSecret === true, isOther: item.isOther === true });
     }
     if (new Set(result.map(({ id }) => id)).size !== result.length) return undefined;
     return result;
@@ -299,35 +297,66 @@ export class CodexAppServerClient {
   }
 
   private readonly handleTransportClose = (generation: number, error: Error): void => {
-    if (!this.stopPromise) this.child?.kill("SIGTERM");
-    this.finalizeConnection(error, generation, !this.stopPromise);
+    this.beginTermination(error, generation, !this.stopPromise);
   };
 
   private readonly handleExit = (code: number | null, signal: NodeJS.Signals | null): void => {
     const detail = signal ? `signal ${signal}` : `code ${String(code)}`;
-    this.finalizeConnection(new Error(`Codex app-server exited with ${detail}`), this.generation, !this.stopPromise);
+    const error = new Error(`Codex app-server exited with ${detail}`);
+    this.beginTermination(error, this.generation, !this.stopPromise, false);
+    this.finishProcess();
   };
 
   private readonly handleProcessError = (error: Error): void => {
-    this.finalizeConnection(error, this.generation, !this.stopPromise);
+    this.beginTermination(error, this.generation, !this.stopPromise, false);
+    this.finishProcess();
   };
 
-  private finalizeConnection(error: Error, generation: number, emitFailures: boolean): void {
-    if (generation !== this.generation || (!this.child && !this.transport)) return;
-    const affected = new Map(this.activeTurns);
-    for (const threadId of this.pendingTurnThreads) if (![...affected.values()].includes(threadId)) affected.set("", threadId);
+  private beginTermination(error: Error, generation: number, emitFailures: boolean, signalChild = true): void {
+    if (generation !== this.generation || !this.child) return;
     const child = this.child;
     const transport = this.transport;
-    this.child = undefined; this.transport = undefined; this.generation++;
+    if (!this.stopPromise) this.stopPromise = new Promise<void>((resolve) => { this.resolveStop = resolve; });
+    this.transport = undefined;
+    this.generation++;
     transport?.close(error);
-    child?.off("exit", this.handleExit); child?.off("error", this.handleProcessError); child?.stderr.off("data", this.ignoreStderr);
+    if (!this.terminationHandled) {
+      this.terminationHandled = true;
+      if (emitFailures) {
+        for (const [turnId, threadId] of this.activeTurns)
+          this.emit({ type: "failed", threadId, turnId, message: error.message });
+        for (const threadId of this.pendingTurns.values())
+          this.emit({ type: "failed", threadId, message: error.message });
+      }
+      this.approvals.clear(); this.questions.clear(); this.activeTurns.clear(); this.pendingTurns.clear();
+    }
+    if (signalChild && !this.stopTimer) {
+      child.kill("SIGTERM");
+      this.stopTimer = setTimeout(() => {
+        if (!child.kill("SIGKILL")) this.finishProcess();
+      }, this.stopTimeoutMs);
+    }
+  }
+
+  private finishProcess(): void {
+    const child = this.child;
+    if (!child) return;
+    this.child = undefined;
+    child.off("exit", this.handleExit); child.off("error", this.handleProcessError); child.stderr.off("data", this.ignoreStderr);
     if (this.stopTimer) clearTimeout(this.stopTimer);
     this.stopTimer = undefined;
-    this.approvals.clear(); this.questions.clear(); this.activeTurns.clear(); this.pendingTurnThreads.clear();
-    if (emitFailures) for (const [turnId, threadId] of affected)
-      this.emit({ type: "failed", threadId, ...(turnId ? { turnId } : {}), message: error.message });
+    const starting = this.starting;
     const resolve = this.resolveStop;
-    this.resolveStop = undefined; this.stopPromise = undefined; resolve?.();
+    const finish = (): void => { this.resolveStop = undefined; this.stopPromise = undefined; resolve?.(); };
+    if (starting) void starting.then(finish, finish); else finish();
+  }
+
+  private markTerminal(turnId: string): void {
+    this.terminalTurns.add(turnId);
+    if (this.terminalTurns.size > 1_000) {
+      const oldest = this.terminalTurns.values().next().value as string | undefined;
+      if (oldest !== undefined) this.terminalTurns.delete(oldest);
+    }
   }
 
   private readonly ignoreStderr = (): void => undefined;

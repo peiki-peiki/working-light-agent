@@ -157,15 +157,15 @@ describe("CodexAppServerClient", () => {
       threadId: "t", turnId: "v", itemId: "i", questions: [
         { id: "mode", header: "Mode", question: "Mode?", options: [{ label: "Fast", description: "quick" }] },
         { id: "notes", header: "Notes", question: "Details?", options: null },
-        { id: "token", header: "Token", question: "Secret?", isSecret: true }
+        { id: "token", header: "Token", question: "Secret?", isSecret: true, isOther: true }
       ]
     });
     expect(listener).toHaveBeenCalledWith(expect.objectContaining({
       type: "question",
       questions: [
-        { id: "mode", prompt: "Mode?", options: ["Fast"], isSecret: false },
-        { id: "notes", prompt: "Details?", isSecret: false },
-        { id: "token", prompt: "Secret?", isSecret: true }
+        { id: "mode", prompt: "Mode?", options: ["Fast"], isSecret: false, isOther: false },
+        { id: "notes", prompt: "Details?", isSecret: false, isOther: false },
+        { id: "token", prompt: "Secret?", isSecret: true, isOther: true }
       ]
     }));
     h.client.resolveQuestion("q", { mode: ["Fast"], notes: ["hello"], token: ["private"] });
@@ -261,5 +261,67 @@ describe("CodexAppServerClient", () => {
     expect(spawnProcess).toHaveBeenCalledWith("/bin/codex", ["app-server", "--listen", "stdio://"], { shell: false });
     child.stdout.emit("close");
     await expect(pending).rejects.toThrow("input stream closed");
+    child.emit("exit", 1, null);
+  });
+
+  it("keeps the child terminating after stdout closes until its real exit", async () => {
+    const h = harness(); await start(h);
+    h.child.stdout.emit("close");
+    const stopping = h.client.stop();
+    let stopped = false; void stopping.then(() => { stopped = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    expect(() => h.client.start()).toThrow("stopping");
+    expect(h.child.kill).toHaveBeenCalledWith("SIGTERM");
+    h.child.emit("exit", 1, null);
+    await stopping;
+  });
+
+  it("waits for initialize rejection before allowing a fresh generation", async () => {
+    const first = new FakeProcess(); const second = new FakeProcess();
+    const spawnProcess = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const client = new CodexAppServerClient({ spawnProcess, stopTimeoutMs: 10 });
+    const starting = client.start();
+    const stopping = client.stop();
+    first.emit("exit", 0, null);
+    await stopping;
+    await expect(starting).rejects.toThrow(/stopped|exited/);
+    const restarted = client.start();
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    second.stdout.write('{"id":1,"result":{}}\n');
+    await restarted;
+    const finalStop = client.stop(); second.emit("exit", 0, null); await finalStop;
+  });
+
+  it("reports every independently pending turn when the child exits", async () => {
+    const h = harness(); await start(h); const listener = vi.fn(); h.client.onEvent(listener);
+    const one = h.client.startTurn({ threadId: "thread-a", prompt: "one" });
+    const two = h.client.startTurn({ threadId: "thread-b", prompt: "two" });
+    h.child.emit("exit", 2, null);
+    await expect(one).rejects.toThrow("exited"); await expect(two).rejects.toThrow("exited");
+    expect(listener.mock.calls.map(([event]) => event.threadId).sort()).toEqual(["thread-a", "thread-b"]);
+  });
+
+  it("intersects structured available decisions without adding permissions", async () => {
+    const h = harness(); await start(h); const listener = vi.fn(); h.client.onEvent(listener);
+    h.request("a", "item/commandExecution/requestApproval", {
+      threadId: "t", turnId: "v", itemId: "i", startedAtMs: 1,
+      availableDecisions: [{ acceptWithExecpolicyAmendment: { execpolicy_amendment: ["allow"] } }, "decline"]
+    });
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({ availableDecisions: ["decline"] }));
+    expect(() => h.client.resolveApproval("a", "accept")).toThrow("not available");
+    h.client.resolveApproval("a", "decline");
+    expect(h.outbound.at(-1)).toEqual({ id: "a", result: { decision: "decline" } });
+    const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
+  });
+
+  it("bounds recently terminal turns while retaining the completion race window", async () => {
+    const h = harness(); await start(h);
+    for (let index = 0; index < 1_100; index++)
+      h.notify("turn/completed", { threadId: "t", turn: { id: `v-${index}`, status: "completed", items: [] } });
+    const internals = h.client as unknown as { terminalTurns: Set<string> };
+    expect(internals.terminalTurns.size).toBeLessThanOrEqual(1_000);
+    expect(internals.terminalTurns.has("v-1099")).toBe(true);
+    const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
   });
 });

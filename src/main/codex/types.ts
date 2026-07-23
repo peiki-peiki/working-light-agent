@@ -12,7 +12,7 @@ export type CodexManagedEvent =
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
 export type ApprovalKind = "command" | "fileChange";
-export interface ManagedQuestion { id: string; prompt: string; options?: string[]; isSecret: boolean }
+export interface ManagedQuestion { id: string; prompt: string; options?: string[]; isSecret: boolean; isOther: boolean }
 export type QuestionAnswers = Record<string, string[]>;
 
 export interface StartThreadOptions {
