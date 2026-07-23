@@ -1,0 +1,254 @@
+import { describe, expect, it, vi } from "vitest";
+import { FeishuClient, type FeishuClientDependencies } from "../src/main/feishu/client";
+import type { FeishuCard, FeishuCredentialInput } from "../src/main/feishu/types";
+
+interface WebSocketCallbacks {
+  onReady: () => void;
+  onError: (error: Error) => void;
+  onReconnecting: () => void;
+  onReconnected: () => void;
+}
+
+function createHarness() {
+  const handlers: Record<string, (event: unknown) => unknown> = {};
+  const apiClients: Array<ReturnType<typeof makeApiClient>> = [];
+  const webSockets: Array<{
+    callbacks: WebSocketCallbacks;
+    start: ReturnType<typeof vi.fn>;
+    close: ReturnType<typeof vi.fn>;
+  }> = [];
+
+  function makeApiClient() {
+    return {
+      create: vi.fn(async () => ({ data: { message_id: `message-${apiClients.length + 1}` } })),
+      patch: vi.fn(async () => ({ code: 0 })),
+      authenticate: vi.fn(async () => ({ code: 0 }))
+    };
+  }
+
+  const dependencies: FeishuClientDependencies = {
+    createApiClient: vi.fn((_credentials: FeishuCredentialInput) => {
+      const client = makeApiClient();
+      apiClients.push(client);
+      return client;
+    }),
+    createEventDispatcher: vi.fn(() => ({
+      register: (registered) => Object.assign(handlers, registered)
+    })),
+    createWebSocketClient: vi.fn((_credentials, callbacks) => {
+      const webSocket = {
+        callbacks,
+        start: vi.fn(async () => callbacks.onReady()),
+        close: vi.fn()
+      };
+      webSockets.push(webSocket);
+      return webSocket;
+    })
+  };
+
+  return { apiClients, dependencies, handlers, webSockets };
+}
+
+const credentials = { appId: "cli_app", appSecret: "secret" };
+
+describe("FeishuClient", () => {
+  it("starts WebSocket event dispatch and emits normalized group text messages", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    const messages: unknown[] = [];
+    const statuses: unknown[] = [];
+    client.onMessage((message) => messages.push(message));
+    client.onStatus((status) => statuses.push(status));
+
+    await client.start(credentials);
+
+    expect(harness.dependencies.createApiClient).toHaveBeenCalledWith(credentials);
+    expect(harness.dependencies.createWebSocketClient).toHaveBeenCalledWith(credentials, expect.any(Object));
+    expect(Object.keys(harness.handlers).sort()).toEqual(["card.action.trigger", "im.message.receive_v1"]);
+    expect(statuses).toEqual([{ state: "connecting" }, { state: "connected" }]);
+
+    await harness.handlers["im.message.receive_v1"]({
+      sender: { sender_id: { open_id: "ou_sender" } },
+      message: {
+        message_id: "om_message",
+        chat_id: "oc_chat",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "你好，Codex" })
+      }
+    });
+
+    expect(messages).toEqual([{
+      messageId: "om_message",
+      chatId: "oc_chat",
+      chatName: "",
+      senderId: "ou_sender",
+      text: "你好，Codex"
+    }]);
+  });
+
+  it("filters private, non-text, and malformed message events", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    const messages: unknown[] = [];
+    client.onMessage((message) => messages.push(message));
+    await client.start(credentials);
+    const receive = harness.handlers["im.message.receive_v1"];
+    const base = {
+      sender: { sender_id: { open_id: "ou_sender" } },
+      message: {
+        message_id: "om_message",
+        chat_id: "oc_chat",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "valid" })
+      }
+    };
+
+    await receive({ ...base, message: { ...base.message, chat_type: "p2p" } });
+    await receive({ ...base, message: { ...base.message, message_type: "image" } });
+    await receive({ ...base, message: { ...base.message, content: "not-json" } });
+    await receive({ ...base, sender: { sender_id: {} } });
+    await receive({ ...base, message: { ...base.message, content: JSON.stringify({ text: 1 }) } });
+
+    expect(messages).toEqual([]);
+  });
+
+  it("normalizes v2 card actions and ignores malformed action payloads", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    const actions: unknown[] = [];
+    client.onCardAction((action) => actions.push(action));
+    await client.start(credentials);
+    const trigger = harness.handlers["card.action.trigger"];
+
+    await trigger({
+      context: { open_chat_id: "oc_chat", open_message_id: "om_card" },
+      operator: { open_id: "ou_sender" },
+      action: {
+        tag: "button",
+        value: { action: "answer", interactionId: "interaction-1", questionId: "mode", value: "Safe" }
+      }
+    });
+    await trigger({
+      context: { open_chat_id: "oc_chat" },
+      operator: { open_id: "ou_sender" },
+      action: { tag: "button", value: { action: "unknown", interactionId: "interaction-2" } }
+    });
+    await trigger({
+      context: {},
+      operator: { open_id: "ou_sender" },
+      action: { tag: "button", value: { action: "approve", interactionId: "interaction-3" } }
+    });
+
+    expect(actions).toEqual([{
+      chatId: "oc_chat",
+      senderId: "ou_sender",
+      action: "answer",
+      interactionId: "interaction-1",
+      value: "Safe"
+    }]);
+  });
+
+  it("uses the Feishu message create and patch APIs", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    const card: FeishuCard = { elements: [{ tag: "div", text: { tag: "plain_text", content: "card" } }] };
+    await client.start(credentials);
+
+    await expect(client.sendText("oc_chat", "hello")).resolves.toBe("message-2");
+    await expect(client.sendCard("oc_chat", card)).resolves.toBe("message-2");
+    await client.updateCard("om_card", card);
+
+    const api = harness.apiClients[0];
+    expect(api.create).toHaveBeenNthCalledWith(1, {
+      params: { receive_id_type: "chat_id" },
+      data: { receive_id: "oc_chat", msg_type: "text", content: JSON.stringify({ text: "hello" }) }
+    });
+    expect(api.create).toHaveBeenNthCalledWith(2, {
+      params: { receive_id_type: "chat_id" },
+      data: { receive_id: "oc_chat", msg_type: "interactive", content: JSON.stringify(card) }
+    });
+    expect(api.patch).toHaveBeenCalledWith({
+      path: { message_id: "om_card" },
+      data: { content: JSON.stringify(card) }
+    });
+  });
+
+  it("tests credentials with an isolated REST client", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    await client.start(credentials);
+
+    await client.testConnection({ appId: "cli_other", appSecret: "other-secret" });
+    await client.sendText("oc_chat", "still current");
+
+    expect(harness.webSockets).toHaveLength(1);
+    expect(harness.apiClients).toHaveLength(2);
+    expect(harness.apiClients[1].authenticate).toHaveBeenCalledWith({
+      data: { app_id: "cli_other", app_secret: "other-secret" }
+    });
+    expect(harness.apiClients[0].create).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports authentication failures and rejects the failed start", async () => {
+    const harness = createHarness();
+    harness.dependencies.createWebSocketClient = vi.fn((_credentials, callbacks) => ({
+      start: vi.fn(async () => {
+        const error = new Error("invalid app credentials");
+        callbacks.onError(error);
+        throw error;
+      }),
+      close: vi.fn()
+    }));
+    const client = new FeishuClient(harness.dependencies);
+    const statuses: unknown[] = [];
+    client.onStatus((status) => statuses.push(status));
+
+    await expect(client.start(credentials)).rejects.toThrow("invalid app credentials");
+    expect(statuses).toEqual([
+      { state: "connecting" },
+      { state: "error", error: "invalid app credentials" }
+    ]);
+    await expect(client.sendText("oc_chat", "no connection")).rejects.toThrow("not connected");
+  });
+
+  it("stops idempotently and ignores events from an old generation", async () => {
+    const firstHandlers: Record<string, (event: unknown) => unknown> = {};
+    const allHandlers: Array<Record<string, (event: unknown) => unknown>> = [];
+    const harness = createHarness();
+    harness.dependencies.createEventDispatcher = vi.fn(() => {
+      const generationHandlers = allHandlers.length === 0 ? firstHandlers : {};
+      allHandlers.push(generationHandlers);
+      return { register: (registered) => Object.assign(generationHandlers, registered) };
+    });
+    const client = new FeishuClient(harness.dependencies);
+    const messages: unknown[] = [];
+    const statuses: unknown[] = [];
+    client.onMessage((message) => messages.push(message));
+    client.onStatus((status) => statuses.push(status));
+    await client.start(credentials);
+
+    await client.stop();
+    await client.stop();
+    expect(harness.webSockets[0].close).toHaveBeenCalledTimes(1);
+    expect(statuses.at(-1)).toEqual({ state: "disabled" });
+
+    await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
+    harness.webSockets[0].callbacks.onError(new Error("old failure"));
+    await firstHandlers["im.message.receive_v1"]({
+      sender: { sender_id: { open_id: "ou_old" } },
+      message: {
+        message_id: "om_old",
+        chat_id: "oc_old",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "old" })
+      }
+    });
+
+    expect(messages).toEqual([]);
+    expect(statuses.at(-1)).toEqual({ state: "connected" });
+  });
+});
