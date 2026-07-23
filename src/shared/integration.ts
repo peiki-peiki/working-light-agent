@@ -5,7 +5,7 @@ export type ManagedTurnState = "idle" | "working" | "waiting" | "error";
 export interface CodexIntegrationPreferences {
   executable: string;
   model: string;
-  reasoningEffort: "low" | "medium" | "high";
+  reasoningEffort: "low" | "medium" | "high" | "xhigh";
   sandbox: "workspace-write";
 }
 
@@ -72,7 +72,7 @@ export const DEFAULT_INTEGRATION_PREFERENCES: IntegrationPreferences = {
   }
 };
 
-const REASONING_EFFORTS: CodexIntegrationPreferences["reasoningEffort"][] = ["low", "medium", "high"];
+const REASONING_EFFORTS: CodexIntegrationPreferences["reasoningEffort"][] = ["low", "medium", "high", "xhigh"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);

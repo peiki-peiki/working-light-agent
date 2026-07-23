@@ -51,6 +51,24 @@ describe("integration state", () => {
     });
   });
 
+  it("preserves a complete valid configuration including xhigh reasoning", () => {
+    const preferences = {
+      version: 1,
+      enabled: true,
+      appId: "cli_app-id",
+      encryptedAppSecret: "encrypted-secret",
+      allowedDirectories: ["/repo", "/workspace"],
+      codex: {
+        executable: "/usr/local/bin/codex",
+        model: "gpt-5",
+        reasoningEffort: "xhigh",
+        sandbox: "workspace-write"
+      }
+    };
+
+    expect(normalizeIntegrationPreferences(preferences)).toEqual(preferences);
+  });
+
   it("removes malformed bindings and entries whose key differs from chatId", () => {
     const valid = {
       chatId: "chat-1",
