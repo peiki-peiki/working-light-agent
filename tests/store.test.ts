@@ -11,7 +11,10 @@ function pathsFor(dir: string) {
     dataDir: dir,
     stateFile: path.join(dir, "state.json"),
     preferencesFile: path.join(dir, "preferences.json"),
-    commandFile: path.join(dir, "command.json")
+    commandFile: path.join(dir, "command.json"),
+    integrationPreferencesFile: path.join(dir, "integration-preferences.json"),
+    chatBindingsFile: path.join(dir, "chat-bindings.json"),
+    integrationRuntimeFile: path.join(dir, "integration-runtime.json")
   };
 }
 

@@ -8,6 +8,9 @@ export interface AppPaths {
   stateFile: string;
   preferencesFile: string;
   commandFile: string;
+  integrationPreferencesFile: string;
+  chatBindingsFile: string;
+  integrationRuntimeFile: string;
 }
 
 export function getDataDir(platform = process.platform, env = process.env): string {
@@ -32,6 +35,9 @@ export function getAppPaths(): AppPaths {
     dataDir,
     stateFile: path.join(dataDir, "state.json"),
     preferencesFile: path.join(dataDir, "preferences.json"),
-    commandFile: path.join(dataDir, "command.json")
+    commandFile: path.join(dataDir, "command.json"),
+    integrationPreferencesFile: path.join(dataDir, "integration-preferences.json"),
+    chatBindingsFile: path.join(dataDir, "chat-bindings.json"),
+    integrationRuntimeFile: path.join(dataDir, "integration-runtime.json")
   };
 }
