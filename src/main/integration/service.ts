@@ -191,6 +191,20 @@ export class IntegrationService {
     });
   }
 
+  removeBinding(chatId: string): Promise<void> {
+    return this.enqueue(async () => {
+      const binding = (await this.dependencies.integrationStore.readBindings()).bindings[chatId];
+      if (binding && this.runtime) {
+        await this.runtime.manager.rebind({
+          ...binding,
+          threadId: undefined,
+          updatedAt: this.dependencies.now()
+        });
+      }
+      await this.dependencies.integrationStore.removeBinding(chatId);
+    });
+  }
+
   clearChatSession(chatId: string): Promise<void> {
     return this.enqueue(async () => {
       const binding = (await this.dependencies.integrationStore.readBindings()).bindings[chatId];

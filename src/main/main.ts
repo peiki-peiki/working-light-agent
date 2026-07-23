@@ -216,9 +216,7 @@ function registerIpc(): void {
     return requireIntegrationService().getStatus();
   });
   ipcMain.handle("agent-light:remove-binding", async (_event, chatId: unknown) => {
-    const storeForBinding = integrationStore;
-    if (!storeForBinding) throw new Error("集成服务尚未启动");
-    await storeForBinding.removeBinding(validateChatId(chatId));
+    await requireIntegrationService().removeBinding(validateChatId(chatId));
     return requireIntegrationService().getStatus();
   });
   ipcMain.handle("agent-light:clear-chat-session", async (_event, chatId: unknown) => {

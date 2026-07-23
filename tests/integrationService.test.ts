@@ -362,6 +362,29 @@ describe("IntegrationService", () => {
     }));
   });
 
+  it("cleans an active session before removing its binding", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret",
+      allowedDirectories: ["/allowed"]
+    });
+    await harness.service.start();
+    await harness.service.bindChat({ chatId: "chat-a", chatName: "A", workDir: "/repo" });
+
+    await harness.service.removeBinding("chat-a");
+
+    expect(harness.manager.rebind).toHaveBeenLastCalledWith(expect.objectContaining({
+      chatId: "chat-a",
+      threadId: undefined
+    }));
+    const lastRebindCall = harness.manager.rebind.mock.invocationCallOrder[
+      harness.manager.rebind.mock.invocationCallOrder.length - 1
+    ];
+    expect(lastRebindCall).toBeLessThan(harness.integrationStore.removeBinding.mock.invocationCallOrder[0]);
+    expect(harness.integrationStore.removeBinding).toHaveBeenCalledWith("chat-a");
+  });
+
   it("ignores stale managed-state generations", async () => {
     const harness = createHarness({
       enabled: true,
