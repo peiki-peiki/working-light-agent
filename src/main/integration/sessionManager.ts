@@ -265,8 +265,11 @@ export class SessionManager {
       await this.startNext(chatId, session);
       return;
     }
-    await this.options.stateSink.setCodexState("error", `飞书托管任务失败：${message}`);
-    await this.updateAggregateState("飞书托管任务已结束");
+    if ([...this.sessions.values()].some((candidate) => candidate.active)) {
+      await this.options.stateSink.setCodexState("working", "其他飞书托管任务仍在执行");
+    } else {
+      await this.options.stateSink.setCodexState("error", `飞书托管任务失败：${message}`);
+    }
   }
 
   private async startNext(chatId: string, session: ChatSession): Promise<void> {
@@ -300,15 +303,31 @@ export class SessionManager {
       await this.options.messenger.sendText(chatId, "该群尚未绑定工作目录，无法新建会话。");
       return;
     }
-    if (session.active || session.queue.length > 0) {
-      await this.options.messenger.sendText(chatId, "当前仍有活动或排队任务，请先使用 /cancel。 ");
-      return;
-    }
-    await this.options.store.setThreadId(chatId, undefined);
+    const active = session.active;
+    const interaction = session.pendingInteraction;
+    const removed = session.queue.length;
+    session.active = undefined;
+    session.queue = [];
+    session.pendingInteraction = undefined;
     session.threadId = undefined;
     session.binding = undefined;
+    if (interaction) interaction.resolved = true;
+    if (interaction) {
+      try {
+        await this.resolveCard(interaction, "会话已重置", "旧任务与交互已取消。");
+      } catch {}
+    }
+    if (active?.threadId && active.turnId) {
+      try {
+        await this.options.codex.interruptTurn(active.threadId, active.turnId);
+      } catch {}
+    }
+    await this.options.store.setThreadId(chatId, undefined);
     await this.refreshBindingFingerprint(chatId, session);
-    await this.options.messenger.sendText(chatId, "已清除旧会话，下一条任务将创建新 thread。");
+    await this.options.messenger.sendText(
+      chatId,
+      `已清除旧会话${removed > 0 ? `及 ${removed} 条排队任务` : ""}，下一条任务将创建新 thread。`
+    );
   }
 
   private async cancel(chatId: string, session: ChatSession): Promise<void> {
@@ -444,12 +463,9 @@ export class SessionManager {
   private async answerQuestionWithText(chatId: string, session: ChatSession, value: string): Promise<void> {
     const interaction = session.pendingInteraction;
     if (!interaction || interaction.kind !== "question") return;
-    const unanswered = interaction.questions?.find((question) => !interaction.answers?.[question.id]);
+    const unanswered = interaction.questions?.find((question) =>
+      !question.isSecret && !interaction.answers?.[question.id]);
     if (!unanswered) {
-      await this.rejectInteraction(chatId);
-      return;
-    }
-    if (unanswered.isSecret) {
       await this.options.messenger.sendText(chatId, "该问题涉及敏感信息，不能在群聊中回答；请使用安全渠道或 /cancel。");
       return;
     }
@@ -514,21 +530,22 @@ export class SessionManager {
       await this.startNext(chatId, session);
       return;
     }
-    const otherActive = [...this.sessions.values()].some((candidate) => candidate.active);
-    if (!otherActive) {
+    if ([...this.sessions.values()].some((candidate) => candidate.active)) {
+      await this.options.stateSink.setCodexState("working", "其他飞书托管任务仍在执行");
+    } else {
       await this.options.stateSink.setCodexState(
         event.type === "completed" ? "done" : "error",
         event.type === "completed" ? "飞书托管任务完成" : `飞书托管任务失败：${event.message}`
       );
     }
-    await this.updateAggregateState("飞书托管任务已结束");
   }
 
   private async updateAggregateState(message: string): Promise<void> {
     const activeSessions = [...this.sessions.values()].filter((session) => session.active);
+    if (activeSessions.length === 0) return;
     const state = activeSessions.some((session) => session.phase === "waiting")
       ? "waiting"
-      : activeSessions.length > 0 ? "working" : "idle";
+      : "working";
     await this.options.stateSink.setCodexState(state, message);
   }
 }

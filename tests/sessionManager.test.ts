@@ -155,6 +155,31 @@ describe("SessionManager", () => {
     expect(harness.codex.interruptTurn).toHaveBeenCalledWith("thread-new", "turn-thread-new");
   });
 
+  it("resets an active session with /new and ignores its late terminal event", async () => {
+    const harness = createHarness([binding("chat-a", { threadId: "thread-old" })]);
+    await harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
+    await harness.manager.handleMessage(harness.message("chat-a", "queued", "m2"));
+    await harness.emit({
+      type: "approval", requestId: "approval-old", threadId: "thread-old", turnId: "turn-thread-old",
+      summary: "old approval", kind: "command", availableDecisions: ["accept", "decline"]
+    });
+
+    await harness.manager.handleMessage(harness.message("chat-a", "/new", "m3"));
+
+    expect(harness.codex.interruptTurn).toHaveBeenCalledWith("thread-old", "turn-thread-old");
+    expect(harness.store.setThreadId).toHaveBeenCalledWith("chat-a", undefined);
+    expect(harness.manager.getSnapshot("chat-a")).toEqual({ queued: 0 });
+    expect(harness.messenger.updateCard).toHaveBeenCalled();
+
+    await harness.emit({ type: "completed", threadId: "thread-old", turnId: "turn-thread-old" });
+    await harness.manager.handleMessage(harness.message("chat-a", "after-reset", "m4"));
+
+    expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual([
+      "first", "after-reset"
+    ]);
+    expect(harness.codex.startThread).toHaveBeenCalledWith({ cwd: "/repo/chat-a", sandbox: "workspace-write" });
+  });
+
   it("accepts an approval once and rejects duplicate or cross-chat callbacks", async () => {
     const harness = createHarness([binding("chat-a"), binding("chat-b")]);
     await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
@@ -252,6 +277,25 @@ describe("SessionManager", () => {
     expect(harness.messenger.sendText).toHaveBeenCalledWith("chat-a", expect.stringContaining("安全渠道"));
   });
 
+  it("answers the first unanswered non-secret question even when a secret question comes first", async () => {
+    const harness = createHarness([binding("chat-a")]);
+    await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
+    await harness.emit({
+      type: "question", requestId: "mixed-1", threadId: "thread-new", turnId: "turn-thread-new",
+      prompt: "Mixed", questions: [
+        { id: "token", prompt: "Token?", isSecret: true, isOther: false },
+        { id: "mode", prompt: "Mode?", isSecret: false, isOther: true }
+      ]
+    });
+    vi.mocked(harness.messenger.sendText).mockClear();
+
+    await harness.manager.handleMessage(harness.message("chat-a", "safe", "m2"));
+
+    expect(harness.manager.getSnapshot("chat-a").pendingInteraction?.answers).toEqual({ mode: ["safe"] });
+    expect(harness.messenger.sendText).toHaveBeenCalledWith("chat-a", expect.stringContaining("已记录"));
+    expect(harness.codex.resolveQuestion).not.toHaveBeenCalled();
+  });
+
   it("does not resume an old thread after the binding changes", async () => {
     const harness = createHarness([binding("chat-a", { threadId: "thread-old" })]);
     await harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
@@ -291,14 +335,34 @@ describe("SessionManager", () => {
     expect(harness.store.markMessageSeen).toHaveBeenCalledTimes(2);
   });
 
-  it("streams text and restores aggregate managed state to idle", async () => {
+  it("streams text and leaves the terminal done state without overwriting it with idle", async () => {
     const harness = createHarness([binding("chat-a")]);
     await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
     await harness.emit({ type: "text", threadId: "thread-new", turnId: "turn-thread-new", text: "hello" });
     await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
 
     expect(harness.messenger.sendText).toHaveBeenCalledWith("chat-a", "hello");
-    expect(harness.stateSink.setCodexState).toHaveBeenCalledWith("working", expect.any(String));
-    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("idle", expect.any(String));
+    expect(vi.mocked(harness.stateSink.setCodexState).mock.calls.map(([state]) => state)).toEqual([
+      "working", "done"
+    ]);
+  });
+
+  it("keeps the aggregate working state when another managed turn remains active", async () => {
+    const harness = createHarness([binding("chat-a"), binding("chat-b")]);
+    vi.mocked(harness.codex.startThread)
+      .mockResolvedValueOnce("thread-a")
+      .mockResolvedValueOnce("thread-b");
+    vi.mocked(harness.codex.startTurn).mockImplementation(async ({ threadId }) => `turn-${threadId}`);
+    await harness.manager.handleMessage(harness.message("chat-a", "one", "m1"));
+    await harness.manager.handleMessage(harness.message("chat-b", "two", "m2"));
+    await harness.emit({
+      type: "question", requestId: "question-b", threadId: "thread-b", turnId: "turn-thread-b",
+      prompt: "Mode?", questions: [{ id: "mode", prompt: "Mode?", isSecret: false, isOther: true }]
+    });
+
+    await harness.emit({ type: "completed", threadId: "thread-a", turnId: "turn-thread-a" });
+
+    expect(harness.stateSink.setCodexState).toHaveBeenLastCalledWith("working", expect.any(String));
+    expect(vi.mocked(harness.stateSink.setCodexState).mock.calls.some(([state]) => state === "done")).toBe(false);
   });
 });
