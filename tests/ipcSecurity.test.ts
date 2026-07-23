@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertTrustedSender } from "../src/main/ipcSecurity";
+import { assertTrustedSender, withTrustedSender } from "../src/main/ipcSecurity";
 
 function windowFor(sender: object): { webContents: object; isDestroyed: () => boolean } {
   return { webContents: sender, isDestroyed: () => false };
@@ -40,9 +40,27 @@ describe("IPC sender security", () => {
     const sender = {};
     const windows = [windowFor(sender)];
 
-    expect(() => assertTrustedSender(eventFor(sender, "file:///app/dist/renderer/settings.html"), windows))
+    const rendererPaths = ["/app/dist/renderer/index.html", "/app/dist/renderer/settings.html"];
+    expect(() => assertTrustedSender(eventFor(sender, "file:///app/dist/renderer/settings.html"), windows, undefined, rendererPaths))
       .not.toThrow();
-    expect(() => assertTrustedSender(eventFor(sender, "file:///app/evil.html"), windows))
+    expect(() => assertTrustedSender(eventFor(sender, "file:///tmp/dist/renderer/index.html"), windows, undefined, rendererPaths))
+      .toThrowError("untrusted IPC sender");
+    expect(() => assertTrustedSender(eventFor(sender, "file:///app/evil.html"), windows, undefined, rendererPaths))
+      .toThrowError("untrusted IPC sender");
+  });
+
+  it("can restrict a handler to the settings window", () => {
+    const mainSender = {};
+    const settingsSender = {};
+    const settingsWindow = windowFor(settingsSender);
+    const handler = withTrustedSender(
+      () => [settingsWindow],
+      () => "ok",
+      () => "http://localhost:5173"
+    );
+
+    expect(handler(eventFor(settingsSender, "http://localhost:5173/settings.html"))).toBe("ok");
+    expect(() => handler(eventFor(mainSender, "http://localhost:5173/")))
       .toThrowError("untrusted IPC sender");
   });
 });

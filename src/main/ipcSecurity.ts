@@ -1,3 +1,5 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 
 const TRUSTED_DEV_PATHS = new Set(["/", "/index.html", "/settings.html"]);
@@ -15,7 +17,11 @@ function isTrustedWindow(sender: object, windows: readonly BrowserWindow[]): boo
   });
 }
 
-function isExpectedRendererUrl(url: string, devServerUrl?: string): boolean {
+function isExpectedRendererUrl(
+  url: string,
+  devServerUrl: string | undefined,
+  productionRendererPaths: readonly string[]
+): boolean {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -37,25 +43,26 @@ function isExpectedRendererUrl(url: string, devServerUrl?: string): boolean {
   if (parsed.protocol !== "file:") {
     return false;
   }
-  let pathname: string;
+  let actualPath: string;
   try {
-    pathname = decodeURIComponent(parsed.pathname).replace(/\/{2,}/g, "/");
+    actualPath = path.resolve(fileURLToPath(parsed));
   } catch {
     return false;
   }
-  return /(?:^|\/)dist\/renderer\/(?:index|settings)\.html$/.test(pathname);
+  return productionRendererPaths.some((expectedPath) => path.resolve(expectedPath) === actualPath);
 }
 
 export function assertTrustedSender(
   event: IpcMainInvokeEvent,
   windows: readonly BrowserWindow[],
-  devServerUrl?: string
+  devServerUrl?: string,
+  productionRendererPaths: readonly string[] = []
 ): void {
   if (!event || !event.sender || !isTrustedWindow(event.sender, windows)) {
     fail();
   }
   const senderFrameUrl = event.senderFrame?.url ?? event.sender.getURL();
-  if (!isExpectedRendererUrl(senderFrameUrl, devServerUrl)) {
+  if (!isExpectedRendererUrl(senderFrameUrl, devServerUrl, productionRendererPaths)) {
     fail();
   }
 }
@@ -63,10 +70,11 @@ export function assertTrustedSender(
 export function withTrustedSender<TArgs extends unknown[], TResult>(
   windows: () => readonly BrowserWindow[],
   handler: (event: IpcMainInvokeEvent, ...args: TArgs) => TResult,
-  devServerUrl: () => string | undefined = () => process.env.VITE_DEV_SERVER_URL
+  devServerUrl: () => string | undefined = () => process.env.VITE_DEV_SERVER_URL,
+  productionRendererPaths: () => readonly string[] = () => []
 ): (event: IpcMainInvokeEvent, ...args: TArgs) => TResult {
   return (event, ...args) => {
-    assertTrustedSender(event, windows(), devServerUrl());
+    assertTrustedSender(event, windows(), devServerUrl(), productionRendererPaths());
     return handler(event, ...args);
   };
 }

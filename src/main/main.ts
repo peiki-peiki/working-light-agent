@@ -1,3 +1,4 @@
+import path from "node:path";
 import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, safeStorage, screen } from "electron";
 import { AgentId, AgentState, AGENT_STATES, assertAgentId, assertAgentState } from "../shared/state";
 import { createStore } from "../shared/store";
@@ -114,7 +115,26 @@ function trustedHandler<TArgs extends unknown[], TResult>(
 ): ReturnType<typeof withTrustedSender<TArgs, TResult>> {
   return withTrustedSender(
     () => [mainWindow, getSettingsWindow()].filter((window): window is BrowserWindow => Boolean(window)),
-    handler
+    handler,
+    () => process.env.VITE_DEV_SERVER_URL,
+    () => [
+      path.resolve(app.getAppPath(), "dist/renderer/index.html"),
+      path.resolve(app.getAppPath(), "dist/renderer/settings.html")
+    ]
+  );
+}
+
+function settingsTrustedHandler<TArgs extends unknown[], TResult>(
+  handler: Parameters<typeof withTrustedSender<TArgs, TResult>>[1]
+): ReturnType<typeof withTrustedSender<TArgs, TResult>> {
+  return withTrustedSender(
+    () => [getSettingsWindow()].filter((window): window is BrowserWindow => Boolean(window)),
+    handler,
+    () => process.env.VITE_DEV_SERVER_URL,
+    () => [
+      path.resolve(app.getAppPath(), "dist/renderer/index.html"),
+      path.resolve(app.getAppPath(), "dist/renderer/settings.html")
+    ]
   );
 }
 
@@ -209,31 +229,31 @@ function registerIpc(): void {
   ipcMain.handle("agent-light:show-agent-menu", trustedHandler((_event, agent: AgentId) => showAgentMenu(agent)));
   ipcMain.handle("agent-light:close-window", trustedHandler((_event) => mainWindow?.close()));
   ipcMain.handle("agent-light:hide-window", trustedHandler((_event) => mainWindow?.hide()));
-  ipcMain.handle("agent-light:get-integration-view", trustedHandler((_event) => requireIntegrationService().getStatus()));
-  ipcMain.handle("agent-light:save-integration-preferences", trustedHandler((_event, input: unknown) =>
+  ipcMain.handle("agent-light:get-integration-view", settingsTrustedHandler((_event) => requireIntegrationService().getStatus()));
+  ipcMain.handle("agent-light:save-integration-preferences", settingsTrustedHandler((_event, input: unknown) =>
     requireIntegrationService().applyPreferences(validatePreferencesInput(input))
   ));
-  ipcMain.handle("agent-light:test-feishu-connection", trustedHandler((_event, input: unknown) =>
+  ipcMain.handle("agent-light:test-feishu-connection", settingsTrustedHandler((_event, input: unknown) =>
     requireIntegrationService().testFeishu(validateFeishuCredentials(input))
   ));
-  ipcMain.handle("agent-light:choose-directory", trustedHandler(async (_event) => {
+  ipcMain.handle("agent-light:choose-directory", settingsTrustedHandler(async (_event) => {
     const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0] ?? null;
   }));
-  ipcMain.handle("agent-light:bind-chat", trustedHandler(async (_event, input: unknown) => {
+  ipcMain.handle("agent-light:bind-chat", settingsTrustedHandler(async (_event, input: unknown) => {
     const binding = validateChatInput(input);
     await requireIntegrationService().bindChat(binding);
     return requireIntegrationService().getStatus();
   }));
-  ipcMain.handle("agent-light:remove-binding", trustedHandler(async (_event, chatId: unknown) => {
+  ipcMain.handle("agent-light:remove-binding", settingsTrustedHandler(async (_event, chatId: unknown) => {
     await requireIntegrationService().removeBinding(validateChatId(chatId));
     return requireIntegrationService().getStatus();
   }));
-  ipcMain.handle("agent-light:clear-chat-session", trustedHandler(async (_event, chatId: unknown) => {
+  ipcMain.handle("agent-light:clear-chat-session", settingsTrustedHandler(async (_event, chatId: unknown) => {
     await requireIntegrationService().clearChatSession(validateChatId(chatId));
     return requireIntegrationService().getStatus();
   }));
-  ipcMain.handle("agent-light:restart-codex-app-server", trustedHandler(async (_event) => {
+  ipcMain.handle("agent-light:restart-codex-app-server", settingsTrustedHandler(async (_event) => {
     await requireIntegrationService().restart();
     return requireIntegrationService().getStatus();
   }));
