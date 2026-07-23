@@ -11,7 +11,7 @@ import type {
 interface FeishuApiResult {
   code?: number;
   msg?: string;
-  data?: { message_id?: string };
+  data?: { message_id?: string; name?: string };
 }
 
 interface FeishuMessageCreatePayload {
@@ -32,6 +32,7 @@ export interface FeishuApiClientAdapter {
   create(payload: FeishuMessageCreatePayload): Promise<FeishuApiResult>;
   patch(payload: FeishuMessagePatchPayload): Promise<FeishuApiResult>;
   authenticate(payload: FeishuAuthenticationPayload): Promise<FeishuApiResult>;
+  getChat(payload: { path: { chat_id: string } }): Promise<FeishuApiResult>;
 }
 
 export interface FeishuEventDispatcherAdapter {
@@ -66,7 +67,8 @@ const defaultDependencies: FeishuClientDependencies = {
     return {
       create: (payload) => client.im.v1.message.create(payload),
       patch: (payload) => client.im.v1.message.patch(payload),
-      authenticate: (payload) => client.auth.v3.tenantAccessToken.internal(payload)
+      authenticate: (payload) => client.auth.v3.tenantAccessToken.internal(payload),
+      getChat: (payload) => client.im.v1.chat.get(payload)
     };
   },
   createEventDispatcher() {
@@ -100,17 +102,19 @@ const defaultDependencies: FeishuClientDependencies = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isString = (value: unknown): value is string => typeof value === "string";
+const isNonEmptyString = (value: unknown): value is string => isString(value) && value.trim().length > 0;
 const isAction = (value: unknown): value is FeishuCardAction["action"] =>
   value === "approve" || value === "reject" || value === "answer";
+const FEISHU_APP_ID = /^cli_[0-9a-fA-F]{16}$/;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 function assertCredentials(credentials: FeishuCredentialInput): void {
-  if (!credentials.appId.trim() || !credentials.appSecret.trim()) {
-    throw new Error("Feishu appId and appSecret are required");
-  }
+  if (!FEISHU_APP_ID.test(credentials.appId))
+    throw new Error("Feishu appId must be cli_ followed by 16 hexadecimal characters");
+  if (!credentials.appSecret.trim()) throw new Error("Feishu appSecret is required");
 }
 
 function assertApiSuccess(result: FeishuApiResult, operation: string): void {
@@ -123,6 +127,7 @@ export class FeishuClient {
   private readonly messageListeners = new Set<(message: FeishuInboundMessage) => void>();
   private readonly cardActionListeners = new Set<(action: FeishuCardAction) => void>();
   private readonly statusListeners = new Set<(status: FeishuConnectionStatus) => void>();
+  private readonly chatNames = new Map<string, string>();
   private apiClient?: FeishuApiClientAdapter;
   private dispatcher?: FeishuEventDispatcherAdapter;
   private webSocket?: FeishuWebSocketAdapter;
@@ -132,13 +137,18 @@ export class FeishuClient {
   constructor(private readonly dependencies: FeishuClientDependencies = defaultDependencies) {}
 
   async start(credentials: FeishuCredentialInput): Promise<void> {
-    assertCredentials(credentials);
     const previousWebSocket = this.webSocket;
     const generation = ++this.generation;
     this.apiClient = undefined;
     this.dispatcher = undefined;
     this.webSocket = undefined;
     previousWebSocket?.close();
+    try {
+      assertCredentials(credentials);
+    } catch (error: unknown) {
+      this.setStatus({ state: "error", error: errorMessage(error) });
+      throw error;
+    }
     this.setStatus({ state: "connecting" });
 
     try {
@@ -255,7 +265,7 @@ export class FeishuClient {
     if (generation === this.generation) this.setStatus(status);
   }
 
-  private handleMessage(generation: number, event: unknown): void {
+  private async handleMessage(generation: number, event: unknown): Promise<void> {
     if (generation !== this.generation || !isRecord(event) || !isRecord(event.sender) ||
         !isRecord(event.sender.sender_id) || !isRecord(event.message)) return;
     const senderId = event.sender.sender_id.open_id;
@@ -270,7 +280,8 @@ export class FeishuClient {
       return;
     }
     if (!isRecord(content) || !isString(content.text)) return;
-    const chatName = isString(message.chat_name) ? message.chat_name : "";
+    const chatName = await this.readChatName(generation, message.chat_id);
+    if (generation !== this.generation) return;
     this.emit(this.messageListeners, {
       messageId: message.message_id,
       chatId: message.chat_id,
@@ -288,16 +299,33 @@ export class FeishuClient {
     const senderId = event.operator.open_id;
     const action = event.action.value.action;
     const interactionId = event.action.value.interactionId;
-    const value = event.action.value.value;
-    if (!isString(chatId) || !isString(senderId) || !isAction(action) || !isString(interactionId) ||
-        (value !== undefined && !isString(value))) return;
-    this.emit(this.cardActionListeners, {
-      chatId,
-      senderId,
-      action,
-      interactionId,
-      ...(isString(value) ? { value } : {})
-    });
+    if (!isString(chatId) || !isString(senderId) || !isAction(action) || !isNonEmptyString(interactionId)) return;
+    if (action === "answer") {
+      const questionId = event.action.value.questionId;
+      const value = event.action.value.value;
+      if (!isNonEmptyString(questionId) || !isNonEmptyString(value)) return;
+      this.emit(this.cardActionListeners, { chatId, senderId, action, interactionId, questionId, value });
+      return;
+    }
+    this.emit(this.cardActionListeners, { chatId, senderId, action, interactionId });
+  }
+
+  private async readChatName(generation: number, chatId: string): Promise<string> {
+    const cached = this.chatNames.get(chatId);
+    if (cached !== undefined) return cached;
+    const apiClient = this.apiClient;
+    if (!apiClient) return "";
+    try {
+      const result = await apiClient.getChat({ path: { chat_id: chatId } });
+      if (generation !== this.generation) return "";
+      assertApiSuccess(result, "Feishu chat lookup");
+      const name = result.data?.name;
+      if (!isString(name)) return "";
+      this.chatNames.set(chatId, name);
+      return name;
+    } catch {
+      return "";
+    }
   }
 
   private setStatus(status: FeishuConnectionStatus): void {

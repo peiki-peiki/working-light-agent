@@ -10,13 +10,15 @@ export interface FeishuInboundMessage {
   text: string;
 }
 
-export interface FeishuCardAction {
+interface FeishuCardActionBase {
   chatId: string;
   senderId: string;
-  action: "approve" | "reject" | "answer";
   interactionId: string;
-  value?: string;
 }
+
+export type FeishuCardAction =
+  | (FeishuCardActionBase & { action: "approve" | "reject" })
+  | (FeishuCardActionBase & { action: "answer"; questionId: string; value: string });
 
 export interface FeishuCardText {
   tag: "plain_text" | "lark_md";

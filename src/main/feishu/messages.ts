@@ -27,18 +27,62 @@ export interface ResolvedCardInput {
   detail?: string;
 }
 
-export function splitFeishuText(text: string, max: number): string[] {
-  if (!Number.isInteger(max) || max <= 0) throw new Error("max must be a positive integer");
+type Segmenter = { segment(input: string): Iterable<{ segment: string }> };
+type SegmenterConstructor = new (locales?: string | string[], options?: { granularity: "grapheme" }) => Segmenter;
+
+function fallbackGraphemes(text: string): string[] {
+  const graphemes: string[] = [];
+  let current = "";
+  let joinNext = false;
+  let regionalIndicators = 0;
+  for (const point of Array.from(text)) {
+    const isExtension = /[\p{M}\uFE0E\uFE0F\u{1F3FB}-\u{1F3FF}]/u.test(point);
+    const isRegionalIndicator = /[\u{1F1E6}-\u{1F1FF}]/u.test(point);
+    const joinsRegionalPair = isRegionalIndicator && regionalIndicators === 1;
+    if (!current) current = point;
+    else if (joinNext || point === "\u200d" || isExtension || joinsRegionalPair) current += point;
+    else {
+      graphemes.push(current);
+      current = point;
+    }
+    joinNext = point === "\u200d";
+    regionalIndicators = isRegionalIndicator ? (joinsRegionalPair ? 0 : 1) : 0;
+  }
+  if (current) graphemes.push(current);
+  return graphemes;
+}
+
+function graphemes(text: string): string[] {
+  const Segmenter = (Intl as unknown as { Segmenter?: SegmenterConstructor }).Segmenter;
+  if (!Segmenter) return fallbackGraphemes(text);
+  return Array.from(new Segmenter(undefined, { granularity: "grapheme" }).segment(text), ({ segment }) => segment);
+}
+
+function serializedTextBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify({ text }), "utf8");
+}
+
+export function splitFeishuText(text: string, maxSerializedBytes: number): string[] {
+  if (!Number.isInteger(maxSerializedBytes) || maxSerializedBytes <= 0)
+    throw new Error("maxSerializedBytes must be a positive integer");
   if (text.length === 0) return [];
 
-  const remaining = Array.from(text);
+  const remaining = graphemes(text);
   const chunks: string[] = [];
   for (let offset = 0; offset < remaining.length; ) {
-    let end = Math.min(offset + max, remaining.length);
-    if (end < remaining.length) {
-      const newline = remaining.lastIndexOf("\n", end - 1);
-      if (newline >= offset) end = newline + 1;
+    let end = offset;
+    let lastNewline = -1;
+    while (end < remaining.length) {
+      const candidate = remaining.slice(offset, end + 1).join("");
+      if (serializedTextBytes(candidate) > maxSerializedBytes) break;
+      end++;
+      if (remaining[end - 1].includes("\n")) lastNewline = end;
     }
+    if (end === offset) {
+      const required = serializedTextBytes(remaining[offset]);
+      throw new Error(`maxSerializedBytes must be at least ${required} bytes for one grapheme`);
+    }
+    if (end < remaining.length && lastNewline > offset) end = lastNewline;
     chunks.push(remaining.slice(offset, end).join(""));
     offset = end;
   }

@@ -25,22 +25,33 @@ function collectButtons(value: unknown): Array<Record<string, unknown>> {
 }
 
 describe("splitFeishuText", () => {
-  it("returns no messages for empty text and rejects an invalid limit", () => {
-    expect(splitFeishuText("", 10)).toEqual([]);
+  it("returns no messages for empty text and rejects an invalid byte limit", () => {
+    expect(splitFeishuText("", 16)).toEqual([]);
     expect(() => splitFeishuText("text", 0)).toThrow("positive integer");
   });
 
-  it("splits ordinary text without losing content", () => {
-    const chunks = splitFeishuText("abcdefghij", 4);
+  it("splits ordinary text by serialized JSON UTF-8 bytes without losing content", () => {
+    const chunks = splitFeishuText("abcdefghij", 15);
     expect(chunks).toEqual(["abcd", "efgh", "ij"]);
     expect(chunks.join("")).toBe("abcdefghij");
+    expect(chunks.every((chunk) => Buffer.byteLength(JSON.stringify({ text: chunk }), "utf8") <= 15)).toBe(true);
   });
 
-  it("prefers a newline boundary and does not split surrogate pairs", () => {
-    expect(splitFeishuText("abc\ndefgh", 6)).toEqual(["abc\n", "defgh"]);
-    const chunks = splitFeishuText("A😀B😀C", 2);
+  it("prefers a newline boundary and does not split emoji graphemes", () => {
+    expect(splitFeishuText("abc\ndefgh", 16)).toEqual(["abc\n", "defgh"]);
+    const chunks = splitFeishuText("A😀B😀C", 16);
     expect(chunks).toEqual(["A😀", "B😀", "C"]);
-    expect(chunks.every((chunk) => !/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(chunk))).toBe(true);
+    expect(splitFeishuText("X👨‍👩‍👧‍👦Y", 37)).toEqual(["X👨‍👩‍👧‍👦", "Y"]);
+  });
+
+  it("accounts for JSON escaping of quotes and backslashes", () => {
+    const chunks = splitFeishuText("a\"\\b", 14);
+    expect(chunks).toEqual(["a\"", "\\b"]);
+    expect(chunks.every((chunk) => Buffer.byteLength(JSON.stringify({ text: chunk }), "utf8") <= 14)).toBe(true);
+  });
+
+  it("rejects a byte limit too small for one grapheme", () => {
+    expect(() => splitFeishuText("👨‍👩‍👧‍👦", 35)).toThrow("at least 36");
   });
 });
 
