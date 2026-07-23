@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   buildApprovalCard,
@@ -5,6 +6,7 @@ import {
   buildResolvedCard,
   splitFeishuText
 } from "../src/main/feishu/messages";
+import type { FeishuCard } from "../src/main/feishu/types";
 
 function collectButtons(value: unknown): Array<Record<string, unknown>> {
   const buttons: Array<Record<string, unknown>> = [];
@@ -43,8 +45,13 @@ describe("splitFeishuText", () => {
 });
 
 describe("Feishu cards", () => {
+  it("keeps message builders independent from SDK card types", () => {
+    const source = readFileSync(new URL("../src/main/feishu/messages.ts", import.meta.url), "utf8");
+    expect(source).not.toContain("@larksuiteoapi/node-sdk");
+  });
+
   it("builds a Chinese approval card with single-use interaction actions", () => {
-    const card = buildApprovalCard({
+    const card: FeishuCard = buildApprovalCard({
       approvalId: "approval-1",
       interactionId: "interaction-1",
       summary: "运行 pnpm test",
@@ -63,7 +70,7 @@ describe("Feishu cards", () => {
   });
 
   it("renders every question and option but never offers a public secret answer", () => {
-    const card = buildQuestionCard({
+    const card: FeishuCard = buildQuestionCard({
       interactionId: "interaction-q",
       questions: [
         { id: "mode", prompt: "选择模式", options: ["Fast", "Safe"], isSecret: false, isOther: true },
@@ -89,7 +96,11 @@ describe("Feishu cards", () => {
   });
 
   it("builds a resolved card that states the result and has no buttons", () => {
-    const card = buildResolvedCard({ title: "请求已处理", result: "已拒绝", detail: "由 user-1 操作" });
+    const card: FeishuCard = buildResolvedCard({
+      title: "请求已处理",
+      result: "已拒绝",
+      detail: "由 user-1 操作"
+    });
     expect(JSON.stringify(card)).toContain("已拒绝");
     expect(collectButtons(card)).toEqual([]);
   });

@@ -1,4 +1,4 @@
-import type { InteractiveCard, InteractiveCardElement } from "@larksuiteoapi/node-sdk";
+import type { FeishuCard, FeishuCardElement } from "./types";
 
 export interface ApprovalCardInput {
   approvalId: string;
@@ -45,11 +45,11 @@ export function splitFeishuText(text: string, max: number): string[] {
   return chunks;
 }
 
-function textElement(content: string): InteractiveCardElement {
+function textElement(content: string): FeishuCardElement {
   return { tag: "div", text: { tag: "lark_md", content } };
 }
 
-export function buildApprovalCard(input: ApprovalCardInput): InteractiveCard {
+export function buildApprovalCard(input: ApprovalCardInput): FeishuCard {
   const decisions = input.decisions ?? ["approve", "reject"];
   const actions = decisions.map((action) => ({
     tag: "button" as const,
@@ -57,7 +57,7 @@ export function buildApprovalCard(input: ApprovalCardInput): InteractiveCard {
     type: action === "approve" ? ("primary" as const) : ("danger" as const),
     value: { action, interactionId: input.interactionId }
   }));
-  const elements: InteractiveCardElement[] = [
+  const elements: FeishuCardElement[] = [
     textElement(`**请求**：${input.summary}`),
     textElement(`**工作目录**：${input.workDir}`),
     { tag: "note", elements: [{ tag: "plain_text", content: `审批 ID：${input.approvalId}` }] }
@@ -70,8 +70,8 @@ export function buildApprovalCard(input: ApprovalCardInput): InteractiveCard {
   };
 }
 
-export function buildQuestionCard(input: QuestionCardInput): InteractiveCard {
-  const elements: InteractiveCardElement[] = [];
+export function buildQuestionCard(input: QuestionCardInput): FeishuCard {
+  const elements: FeishuCardElement[] = [];
   for (const [index, question] of input.questions.entries()) {
     elements.push(textElement(`**${index + 1}. ${question.prompt}**`));
     if (question.isSecret) {
@@ -113,8 +113,8 @@ export function buildQuestionCard(input: QuestionCardInput): InteractiveCard {
   };
 }
 
-export function buildResolvedCard(input: ResolvedCardInput): InteractiveCard {
-  const elements: InteractiveCardElement[] = [textElement(`**${input.result}**`)];
+export function buildResolvedCard(input: ResolvedCardInput): FeishuCard {
+  const elements: FeishuCardElement[] = [textElement(`**${input.result}**`)];
   if (input.detail) elements.push(textElement(input.detail));
   return {
     config: { wide_screen_mode: true, update_multi: true },

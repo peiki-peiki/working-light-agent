@@ -165,7 +165,6 @@ export class FeishuClient {
       if (generation !== this.generation || this.webSocket !== webSocket) {
         throw new Error("Feishu connection changed");
       }
-      if (this.status.state === "connecting") this.setStatus({ state: "connected" });
     } catch (error: unknown) {
       if (generation === this.generation) {
         const webSocket = this.webSocket;

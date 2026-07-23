@@ -18,7 +18,34 @@ export interface FeishuCardAction {
   value?: string;
 }
 
-export type FeishuCard = object;
+export interface FeishuCardText {
+  tag: "plain_text" | "lark_md";
+  content: string;
+}
+
+export interface FeishuCardButton {
+  tag: "button";
+  text: FeishuCardText;
+  type?: "default" | "primary" | "danger";
+  value: Record<string, string>;
+}
+
+export type FeishuCardElement =
+  | { tag: "div"; text: FeishuCardText }
+  | { tag: "note"; elements: FeishuCardText[] }
+  | { tag: "action"; layout?: "bisected" | "trisection" | "flow"; actions: FeishuCardButton[] };
+
+export interface FeishuCard {
+  config?: {
+    update_multi?: boolean;
+    wide_screen_mode?: boolean;
+  };
+  header?: {
+    template?: "blue" | "orange" | "grey";
+    title: FeishuCardText;
+  };
+  elements: FeishuCardElement[];
+}
 
 export interface FeishuConnectionStatus {
   state: IntegrationConnectionState;

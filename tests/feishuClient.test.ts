@@ -38,7 +38,7 @@ function createHarness() {
     createWebSocketClient: vi.fn((_credentials, callbacks) => {
       const webSocket = {
         callbacks,
-        start: vi.fn(async () => callbacks.onReady()),
+        start: vi.fn(async () => undefined),
         close: vi.fn()
       };
       webSockets.push(webSocket);
@@ -52,12 +52,10 @@ function createHarness() {
 const credentials = { appId: "cli_app", appSecret: "secret" };
 
 describe("FeishuClient", () => {
-  it("starts WebSocket event dispatch and emits normalized group text messages", async () => {
+  it("stays connecting until the WebSocket handshake is confirmed", async () => {
     const harness = createHarness();
     const client = new FeishuClient(harness.dependencies);
-    const messages: unknown[] = [];
     const statuses: unknown[] = [];
-    client.onMessage((message) => messages.push(message));
     client.onStatus((status) => statuses.push(status));
 
     await client.start(credentials);
@@ -65,7 +63,21 @@ describe("FeishuClient", () => {
     expect(harness.dependencies.createApiClient).toHaveBeenCalledWith(credentials);
     expect(harness.dependencies.createWebSocketClient).toHaveBeenCalledWith(credentials, expect.any(Object));
     expect(Object.keys(harness.handlers).sort()).toEqual(["card.action.trigger", "im.message.receive_v1"]);
+    expect(statuses).toEqual([{ state: "connecting" }]);
+    await expect(client.sendText("oc_chat", "too early")).rejects.toThrow("not connected");
+
+    harness.webSockets[0].callbacks.onReady();
+
     expect(statuses).toEqual([{ state: "connecting" }, { state: "connected" }]);
+  });
+
+  it("emits normalized group text messages", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    const messages: unknown[] = [];
+    client.onMessage((message) => messages.push(message));
+    await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
 
     await harness.handlers["im.message.receive_v1"]({
       sender: { sender_id: { open_id: "ou_sender" } },
@@ -155,6 +167,7 @@ describe("FeishuClient", () => {
     const client = new FeishuClient(harness.dependencies);
     const card: FeishuCard = { elements: [{ tag: "div", text: { tag: "plain_text", content: "card" } }] };
     await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
 
     await expect(client.sendText("oc_chat", "hello")).resolves.toBe("message-2");
     await expect(client.sendCard("oc_chat", card)).resolves.toBe("message-2");
@@ -179,6 +192,7 @@ describe("FeishuClient", () => {
     const harness = createHarness();
     const client = new FeishuClient(harness.dependencies);
     await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
 
     await client.testConnection({ appId: "cli_other", appSecret: "other-secret" });
     await client.sendText("oc_chat", "still current");
@@ -191,21 +205,18 @@ describe("FeishuClient", () => {
     expect(harness.apiClients[0].create).toHaveBeenCalledTimes(1);
   });
 
-  it("reports authentication failures and rejects the failed start", async () => {
+  it("reports asynchronous authentication failures and prevents sending", async () => {
     const harness = createHarness();
-    harness.dependencies.createWebSocketClient = vi.fn((_credentials, callbacks) => ({
-      start: vi.fn(async () => {
-        const error = new Error("invalid app credentials");
-        callbacks.onError(error);
-        throw error;
-      }),
-      close: vi.fn()
-    }));
     const client = new FeishuClient(harness.dependencies);
     const statuses: unknown[] = [];
     client.onStatus((status) => statuses.push(status));
 
-    await expect(client.start(credentials)).rejects.toThrow("invalid app credentials");
+    await client.start(credentials);
+    expect(statuses).toEqual([{ state: "connecting" }]);
+    await expect(client.sendText("oc_chat", "not ready")).rejects.toThrow("not connected");
+
+    harness.webSockets[0].callbacks.onError(new Error("invalid app credentials"));
+
     expect(statuses).toEqual([
       { state: "connecting" },
       { state: "error", error: "invalid app credentials" }
@@ -228,6 +239,7 @@ describe("FeishuClient", () => {
     client.onMessage((message) => messages.push(message));
     client.onStatus((status) => statuses.push(status));
     await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
 
     await client.stop();
     await client.stop();
@@ -235,6 +247,7 @@ describe("FeishuClient", () => {
     expect(statuses.at(-1)).toEqual({ state: "disabled" });
 
     await client.start(credentials);
+    harness.webSockets[1].callbacks.onReady();
     harness.webSockets[0].callbacks.onReady();
     harness.webSockets[0].callbacks.onError(new Error("old failure"));
     await firstHandlers["im.message.receive_v1"]({
