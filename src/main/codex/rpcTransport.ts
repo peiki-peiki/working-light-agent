@@ -24,6 +24,7 @@ export class JsonRpcError extends Error {
 
 export class JsonRpcTransport {
   private static readonly DEFAULT_TIMEOUT_MS = 30_000;
+  private static readonly MAX_QUEUED_FRAMES = 1_000;
 
   private readonly pending = new Map<RpcId, PendingRequest>();
   private readonly notificationListeners = new Set<(method: string, params: unknown) => void>();
@@ -34,6 +35,8 @@ export class JsonRpcTransport {
   private readonly debug: (message: string) => void;
   private nextId = 1;
   private buffer = "";
+  private blocked = false;
+  private readonly queuedFrames: string[] = [];
   private closedError: Error | undefined;
 
   constructor(
@@ -46,7 +49,9 @@ export class JsonRpcTransport {
     input.on("data", this.handleData);
     input.on("error", this.handleStreamError);
     input.on("end", this.handleInputEnd);
+    input.on("close", this.handleInputClose);
     output.on("error", this.handleStreamError);
+    output.on("close", this.handleOutputClose);
   }
 
   request<T>(method: string, params?: unknown, timeoutMs = JsonRpcTransport.DEFAULT_TIMEOUT_MS): Promise<T> {
@@ -93,19 +98,39 @@ export class JsonRpcTransport {
   }
 
   close(error: Error = new Error("JSON-RPC transport closed")): void {
+    this.finishClose(error);
+  }
+
+  private finishClose(error: Error, physicallyClosed?: Readable | Writable): void {
     if (this.closedError) return;
     this.closedError = error;
 
     this.input.off("data", this.handleData);
     this.input.off("error", this.handleStreamError);
     this.input.off("end", this.handleInputEnd);
+    this.input.off("close", this.handleInputClose);
     this.output.off("error", this.handleStreamError);
+    this.output.off("close", this.handleOutputClose);
+    this.output.off("drain", this.handleDrain);
+    this.blocked = false;
+    this.queuedFrames.length = 0;
 
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timeout);
       pending.reject(error);
     }
     this.pending.clear();
+    this.notificationListeners.clear();
+    this.requestListeners.clear();
+    this.protocolErrorListeners.clear();
+
+    if (physicallyClosed !== this.input) this.installLateErrorGuard(this.input);
+    if (
+      physicallyClosed !== this.output &&
+      (this.output as unknown as object) !== (this.input as unknown as object)
+    ) {
+      this.installLateErrorGuard(this.output);
+    }
   }
 
   private readonly handleData = (chunk: string | Buffer): void => {
@@ -124,7 +149,26 @@ export class JsonRpcTransport {
   };
 
   private readonly handleInputEnd = (): void => {
-    this.close(new Error("JSON-RPC input stream ended"));
+    const tail = this.buffer.replace(/\r$/, "");
+    this.buffer = "";
+    if (tail.trim()) this.handleLine(tail);
+    this.finishClose(new Error("JSON-RPC input stream ended"));
+  };
+
+  private readonly handleInputClose = (): void => {
+    this.finishClose(new Error("JSON-RPC input stream closed"), this.input);
+  };
+
+  private readonly handleOutputClose = (): void => {
+    this.finishClose(new Error("JSON-RPC output stream closed"), this.output);
+  };
+
+  private readonly handleDrain = (): void => {
+    this.blocked = false;
+    while (!this.closedError && !this.blocked && this.queuedFrames.length > 0) {
+      const frame = this.queuedFrames.shift();
+      if (frame !== undefined) this.writeFrame(frame);
+    }
   };
 
   private handleLine(line: string): void {
@@ -160,13 +204,25 @@ export class JsonRpcTransport {
       return;
     }
 
+    const hasResult = Object.prototype.hasOwnProperty.call(value, "result");
+    const hasError = Object.prototype.hasOwnProperty.call(value, "error");
+    const rpcError = value.error;
+    const validError =
+      hasError &&
+      rpcError !== null &&
+      typeof rpcError === "object" &&
+      typeof (rpcError as Record<string, unknown>).code === "number" &&
+      typeof (rpcError as Record<string, unknown>).message === "string";
+    if (hasResult === hasError || (hasError && !validError)) {
+      this.reportProtocolError(new Error(`Invalid JSON-RPC response for id: ${String(id)}`));
+      return;
+    }
+
     this.pending.delete(id);
     clearTimeout(pending.timeout);
-    if (value.error && typeof value.error === "object") {
+    if (validError) {
       const rpcError = value.error as Record<string, unknown>;
-      const code = typeof rpcError.code === "number" ? rpcError.code : -32603;
-      const message = typeof rpcError.message === "string" ? rpcError.message : "JSON-RPC error";
-      pending.reject(new JsonRpcError(code, message));
+      pending.reject(new JsonRpcError(rpcError.code as number, rpcError.message as string));
     } else {
       pending.resolve(value.result);
     }
@@ -174,16 +230,52 @@ export class JsonRpcTransport {
 
   private write(message: Record<string, unknown>): boolean {
     if (this.closedError) return false;
+    try {
+      const frame = `${JSON.stringify(message)}\n`;
+      if (this.blocked) {
+        if (this.queuedFrames.length >= JsonRpcTransport.MAX_QUEUED_FRAMES) {
+          this.finishClose(new Error("JSON-RPC output queue limit exceeded"));
+          return false;
+        }
+        this.queuedFrames.push(frame);
+        return true;
+      }
+      return this.writeFrame(frame);
+    } catch (cause) {
+      this.finishClose(cause instanceof Error ? cause : new Error(String(cause)));
+      return false;
+    }
+  }
+
+  private writeFrame(frame: string): boolean {
     if (!this.output.writable || this.output.destroyed) {
-      this.close(new Error("JSON-RPC output stream is not writable"));
+      this.finishClose(new Error("JSON-RPC output stream is not writable"));
       return false;
     }
     try {
-      this.output.write(`${JSON.stringify(message)}\n`);
+      if (!this.output.write(frame)) {
+        this.blocked = true;
+        this.output.once("drain", this.handleDrain);
+      }
       return true;
     } catch (cause) {
-      this.close(cause instanceof Error ? cause : new Error(String(cause)));
+      this.finishClose(cause instanceof Error ? cause : new Error(String(cause)));
       return false;
     }
+  }
+
+  private reportProtocolError(error: Error): void {
+    for (const listener of this.protocolErrorListeners) listener(error);
+  }
+
+  private installLateErrorGuard(stream: Readable | Writable): void {
+    if (stream.closed) return;
+    const ignoreError = (): void => undefined;
+    const removeGuard = (): void => {
+      stream.off("error", ignoreError);
+      stream.off("close", removeGuard);
+    };
+    stream.on("error", ignoreError);
+    stream.once("close", removeGuard);
   }
 }

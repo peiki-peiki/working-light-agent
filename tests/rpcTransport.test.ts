@@ -1,4 +1,4 @@
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JsonRpcError, JsonRpcTransport } from "../src/main/codex/rpcTransport";
 
@@ -14,6 +14,24 @@ function createHarness(debug: (message: string) => void = () => undefined) {
 
 async function tick(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+class ControlledWritable extends Writable {
+  readonly chunks: string[] = [];
+  private callbacks: Array<() => void> = [];
+
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+
+  _write(chunk: Buffer, _encoding: BufferEncoding, callback: () => void): void {
+    this.chunks.push(chunk.toString());
+    this.callbacks.push(callback);
+  }
+
+  release(): void {
+    this.callbacks.shift()?.();
+  }
 }
 
 afterEach(() => {
@@ -183,5 +201,149 @@ describe("JsonRpcTransport", () => {
 
     await assertion;
     await expect(transport.request("after-error")).rejects.toThrow("broken pipe");
+  });
+
+  it.each(["input", "output"] as const)("rejects pending requests when the %s stream closes", async (side) => {
+    const { input, output, transport } = createHarness();
+    const pending = transport.request("pending");
+    const assertion = expect(pending).rejects.toThrow(`${side} stream closed`);
+
+    (side === "input" ? input : output).emit("close");
+
+    await assertion;
+  });
+
+  it("guards late stream errors after close and removes guards after physical close", () => {
+    const { input, output, transport } = createHarness();
+
+    transport.close();
+
+    expect(() => output.emit("error", new Error("late EPIPE"))).not.toThrow();
+    expect(() => input.emit("error", new Error("late read error"))).not.toThrow();
+    input.emit("close");
+    output.emit("close");
+    expect(input.listenerCount("error")).toBe(0);
+    expect(output.listenerCount("error")).toBe(0);
+  });
+
+  it("queues frames during backpressure and flushes them in order on drain", async () => {
+    const input = new PassThrough();
+    const output = new ControlledWritable();
+    const transport = new JsonRpcTransport(input, output, { debug: () => undefined });
+
+    const one = transport.request("one").catch(() => undefined);
+    const two = transport.request("two").catch(() => undefined);
+    const three = transport.request("three").catch(() => undefined);
+    expect(output.chunks).toEqual(['{"id":1,"method":"one"}\n']);
+
+    output.release();
+    await tick();
+    expect(output.chunks).toEqual([
+      '{"id":1,"method":"one"}\n',
+      '{"id":2,"method":"two"}\n'
+    ]);
+
+    output.release();
+    await tick();
+    expect(output.chunks).toEqual([
+      '{"id":1,"method":"one"}\n',
+      '{"id":2,"method":"two"}\n',
+      '{"id":3,"method":"three"}\n'
+    ]);
+    transport.close();
+    await Promise.all([one, two, three]);
+  });
+
+  it("clears queued frames and drain listeners when closed under backpressure", async () => {
+    const input = new PassThrough();
+    const output = new ControlledWritable();
+    const transport = new JsonRpcTransport(input, output, { debug: () => undefined });
+    const one = transport.request("one");
+    const two = transport.request("two");
+    const oneAssertion = expect(one).rejects.toThrow("stopped");
+    const twoAssertion = expect(two).rejects.toThrow("stopped");
+
+    transport.close(new Error("stopped"));
+    output.release();
+    await tick();
+
+    await oneAssertion;
+    await twoAssertion;
+    expect(output.chunks).toEqual(['{"id":1,"method":"one"}\n']);
+    expect(output.listenerCount("drain")).toBe(0);
+  });
+
+  it("closes instead of throwing when a queued write fails during drain", async () => {
+    const input = new PassThrough();
+    const output = new ControlledWritable();
+    const transport = new JsonRpcTransport(input, output, { debug: () => undefined });
+    const one = transport.request("one");
+    const two = transport.request("two");
+    const oneAssertion = expect(one).rejects.toThrow("EPIPE during drain");
+    const twoAssertion = expect(two).rejects.toThrow("EPIPE during drain");
+    output.write = vi.fn(() => {
+      throw new Error("EPIPE during drain");
+    }) as unknown as typeof output.write;
+
+    expect(() => output.emit("drain")).not.toThrow();
+
+    await oneAssertion;
+    await twoAssertion;
+  });
+
+  it("processes a final response without a newline before input end", async () => {
+    const { input, transport } = createHarness();
+    const response = transport.request<string>("tail");
+
+    input.end('{"id":1,"result":"ok"}');
+
+    await expect(response).resolves.toBe("ok");
+  });
+
+  it("reports a malformed final frame before input end closes the transport", async () => {
+    const { input, transport } = createHarness();
+    const protocolError = vi.fn();
+    transport.onProtocolError(protocolError);
+    const pending = transport.request("tail");
+    const assertion = expect(pending).rejects.toThrow("input stream ended");
+
+    input.end("{bad tail");
+
+    await assertion;
+    expect(protocolError).toHaveBeenCalledOnce();
+  });
+
+  it("reports invalid response shapes and keeps the request pending for a valid response", async () => {
+    const { input, transport } = createHarness();
+    const protocolError = vi.fn();
+    transport.onProtocolError(protocolError);
+    const response = transport.request<string>("strict-response");
+
+    input.write('{"id":1}\n');
+    input.write('{"id":1,"result":"wrong","error":{"code":1,"message":"wrong"}}\n');
+    input.write('{"id":1,"error":"wrong"}\n');
+    input.write('{"id":1,"result":"right"}\n');
+
+    expect(protocolError).toHaveBeenCalledTimes(3);
+    await expect(response).resolves.toBe("right");
+    transport.close();
+  });
+
+  it("clears all subscriber collections on close", () => {
+    const { transport } = createHarness();
+    transport.onNotification(() => undefined);
+    transport.onRequest(() => undefined);
+    transport.onProtocolError(() => undefined);
+
+    transport.close();
+
+    const internals = transport as unknown as {
+      notificationListeners: Set<unknown>;
+      requestListeners: Set<unknown>;
+      protocolErrorListeners: Set<unknown>;
+    };
+    expect(internals.notificationListeners.size).toBe(0);
+    expect(internals.requestListeners.size).toBe(0);
+    expect(internals.protocolErrorListeners.size).toBe(0);
   });
 });
