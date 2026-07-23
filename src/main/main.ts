@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, Tray, ipcMain, safeStorage, screen } from "electron";
+import { app, BrowserWindow, Menu, Tray, dialog, ipcMain, safeStorage, screen } from "electron";
 import { AgentId, AgentState, AGENT_STATES, assertAgentId, assertAgentState } from "../shared/state";
 import { createStore } from "../shared/store";
 import { FLOATING_WINDOW_HEIGHT, createFloatingWindow, resolveFloatingWindowWidth } from "./window";
@@ -8,6 +8,11 @@ import { AgentDetection, detectAgents } from "../shared/detector";
 import { createIntegrationStore } from "../shared/integrationStore";
 import { createIntegrationService, IntegrationService } from "./integration/service";
 import { SecretStore } from "./integration/secretStore";
+import type {
+  FeishuCredentialInput,
+  IntegrationPreferencesInput
+} from "../shared/integration";
+import { createOrShowSettingsWindow } from "./settingsWindow";
 
 function log(message: string): void {
   console.log(`[agent-light:main] ${message}`);
@@ -27,8 +32,81 @@ let tray: Tray | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let previousStates: Partial<Record<AgentId, AgentState>> = {};
 let integrationService: IntegrationService | null = null;
+let integrationStore: ReturnType<typeof createIntegrationStore> | null = null;
 let quitCleanupStarted = false;
 let quitAfterCleanup = false;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new TypeError(`${field} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function stringValue(value: unknown, field: string): string {
+  if (typeof value !== "string") throw new TypeError(`${field} must be a string`);
+  return value.trim();
+}
+
+function validatePreferencesInput(value: unknown): IntegrationPreferencesInput {
+  if (!isRecord(value)) throw new TypeError("preferences must be an object");
+  if (typeof value.enabled !== "boolean") throw new TypeError("enabled must be boolean");
+  if (!Array.isArray(value.allowedDirectories) || value.allowedDirectories.some((item) => typeof item !== "string")) {
+    throw new TypeError("allowedDirectories must be an array of strings");
+  }
+  if (!isRecord(value.codex)) throw new TypeError("codex must be an object");
+  const reasoningEfforts = ["low", "medium", "high", "xhigh"] as const;
+  if (!reasoningEfforts.includes(value.codex.reasoningEffort as (typeof reasoningEfforts)[number])) {
+    throw new TypeError("codex.reasoningEffort is invalid");
+  }
+  const reasoningEffort = value.codex.reasoningEffort as (typeof reasoningEfforts)[number];
+  if (value.codex.sandbox !== "workspace-write") throw new TypeError("codex.sandbox is invalid");
+  if (value.appSecret !== undefined && typeof value.appSecret !== "string") {
+    throw new TypeError("appSecret must be a string");
+  }
+  return {
+    enabled: value.enabled,
+    appId: stringValue(value.appId, "appId"),
+    ...(value.appSecret === undefined ? {} : { appSecret: value.appSecret }),
+    allowedDirectories: value.allowedDirectories.map((item) => item.trim()).filter(Boolean),
+    codex: {
+      executable: nonEmptyString(value.codex.executable, "codex.executable"),
+      model: typeof value.codex.model === "string" ? value.codex.model : "",
+      reasoningEffort,
+      sandbox: "workspace-write"
+    }
+  };
+}
+
+function validateFeishuCredentials(value: unknown): FeishuCredentialInput {
+  if (!isRecord(value)) throw new TypeError("credentials must be an object");
+  return {
+    appId: nonEmptyString(value.appId, "appId"),
+    appSecret: nonEmptyString(value.appSecret, "appSecret")
+  };
+}
+
+function validateChatInput(value: unknown): { chatId: string; chatName: string; workDir: string } {
+  if (!isRecord(value)) throw new TypeError("binding must be an object");
+  return {
+    chatId: nonEmptyString(value.chatId, "chatId"),
+    chatName: nonEmptyString(value.chatName, "chatName"),
+    workDir: nonEmptyString(value.workDir, "workDir")
+  };
+}
+
+function validateChatId(value: unknown): string {
+  return nonEmptyString(value, "chatId");
+}
+
+function requireIntegrationService(): IntegrationService {
+  if (!integrationService) throw new Error("集成服务尚未启动");
+  return integrationService;
+}
 
 function broadcastState(state: Awaited<ReturnType<typeof store.readState>>): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -121,12 +199,46 @@ function registerIpc(): void {
   ipcMain.handle("agent-light:show-agent-menu", (_event, agent: AgentId) => showAgentMenu(agent));
   ipcMain.handle("agent-light:close-window", () => mainWindow?.close());
   ipcMain.handle("agent-light:hide-window", () => mainWindow?.hide());
+  ipcMain.handle("agent-light:get-integration-view", () => requireIntegrationService().getStatus());
+  ipcMain.handle("agent-light:save-integration-preferences", (_event, input: unknown) =>
+    requireIntegrationService().applyPreferences(validatePreferencesInput(input))
+  );
+  ipcMain.handle("agent-light:test-feishu-connection", (_event, input: unknown) =>
+    requireIntegrationService().testFeishu(validateFeishuCredentials(input))
+  );
+  ipcMain.handle("agent-light:choose-directory", async () => {
+    const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  });
+  ipcMain.handle("agent-light:bind-chat", async (_event, input: unknown) => {
+    const binding = validateChatInput(input);
+    await requireIntegrationService().bindChat(binding);
+    return requireIntegrationService().getStatus();
+  });
+  ipcMain.handle("agent-light:remove-binding", async (_event, chatId: unknown) => {
+    const storeForBinding = integrationStore;
+    if (!storeForBinding) throw new Error("集成服务尚未启动");
+    await storeForBinding.removeBinding(validateChatId(chatId));
+    return requireIntegrationService().getStatus();
+  });
+  ipcMain.handle("agent-light:clear-chat-session", async (_event, chatId: unknown) => {
+    await requireIntegrationService().clearChatSession(validateChatId(chatId));
+    return requireIntegrationService().getStatus();
+  });
+  ipcMain.handle("agent-light:restart-codex-app-server", async () => {
+    await requireIntegrationService().restart();
+    return requireIntegrationService().getStatus();
+  });
+  ipcMain.handle("agent-light:open-settings", () => {
+    createOrShowSettingsWindow();
+  });
 }
 
 app.whenReady().then(async () => {
   log("Electron app ready");
+  integrationStore = createIntegrationStore();
   integrationService = createIntegrationService(
-    createIntegrationStore(),
+    integrationStore,
     store,
     new SecretStore(safeStorage)
   );
@@ -136,9 +248,7 @@ app.whenReady().then(async () => {
   registerIpc();
   log("IPC handlers registered");
   mainWindow = createFloatingWindow();
-  tray = createTray(mainWindow, store, () => {
-    console.debug("[agent-light:main] settings requested");
-  });
+  tray = createTray(mainWindow, store, createOrShowSettingsWindow);
   log("tray created");
   mainWindow.on("closed", () => {
     log("floating window closed");
@@ -170,6 +280,7 @@ app.on("before-quit", (event) => {
   const stopping = integrationService?.stop() ?? Promise.resolve();
   void stopping.catch(() => undefined).finally(() => {
     integrationService = null;
+    integrationStore = null;
     quitAfterCleanup = true;
     app.quit();
   });

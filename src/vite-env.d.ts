@@ -1,6 +1,11 @@
 /// <reference types="vite/client" />
 
 import type { AgentDetection } from "./shared/detector";
+import type {
+  FeishuCredentialInput,
+  IntegrationPreferencesInput,
+  IntegrationView
+} from "./shared/integration";
 import type { AgentId, AgentState, AppState, Preferences } from "./shared/state";
 
 declare global {
@@ -17,6 +22,15 @@ declare global {
       showAgentMenu: (agent: AgentId) => Promise<void>;
       closeWindow: () => Promise<void>;
       hideWindow: () => Promise<void>;
+      getIntegrationView: () => Promise<IntegrationView>;
+      saveIntegrationPreferences: (input: IntegrationPreferencesInput) => Promise<IntegrationView>;
+      testFeishuConnection: (input: FeishuCredentialInput) => Promise<{ botName: string }>;
+      chooseDirectory: () => Promise<string | null>;
+      bindChat: (input: { chatId: string; chatName: string; workDir: string }) => Promise<IntegrationView>;
+      removeBinding: (chatId: string) => Promise<IntegrationView>;
+      clearChatSession: (chatId: string) => Promise<IntegrationView>;
+      restartCodexAppServer: () => Promise<IntegrationView>;
+      openSettings: () => Promise<void>;
     };
   }
 }
