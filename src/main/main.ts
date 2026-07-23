@@ -1,10 +1,13 @@
-import { app, BrowserWindow, Menu, Tray, ipcMain, screen } from "electron";
+import { app, BrowserWindow, Menu, Tray, ipcMain, safeStorage, screen } from "electron";
 import { AgentId, AgentState, AGENT_STATES, assertAgentId, assertAgentState } from "../shared/state";
 import { createStore } from "../shared/store";
 import { FLOATING_WINDOW_HEIGHT, createFloatingWindow, resolveFloatingWindowWidth } from "./window";
 import { createTray } from "./tray";
 import { playAttentionSound, shouldPlayAttentionSound } from "./sound";
 import { AgentDetection, detectAgents } from "../shared/detector";
+import { createIntegrationStore } from "../shared/integrationStore";
+import { createIntegrationService, IntegrationService } from "./integration/service";
+import { SecretStore } from "./integration/secretStore";
 
 function log(message: string): void {
   console.log(`[agent-light:main] ${message}`);
@@ -23,6 +26,9 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let previousStates: Partial<Record<AgentId, AgentState>> = {};
+let integrationService: IntegrationService | null = null;
+let quitCleanupStarted = false;
+let quitAfterCleanup = false;
 
 function broadcastState(state: Awaited<ReturnType<typeof store.readState>>): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -119,10 +125,20 @@ function registerIpc(): void {
 
 app.whenReady().then(async () => {
   log("Electron app ready");
+  integrationService = createIntegrationService(
+    createIntegrationStore(),
+    store,
+    new SecretStore(safeStorage)
+  );
+  try {
+    await integrationService.start();
+  } catch {}
   registerIpc();
   log("IPC handlers registered");
   mainWindow = createFloatingWindow();
-  tray = createTray(mainWindow, store);
+  tray = createTray(mainWindow, store, () => {
+    console.debug("[agent-light:main] settings requested");
+  });
   log("tray created");
   mainWindow.on("closed", () => {
     log("floating window closed");
@@ -140,13 +156,23 @@ app.whenReady().then(async () => {
   app.quit();
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
   log("app before-quit");
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
   tray = null;
+  if (quitAfterCleanup) return;
+  event.preventDefault();
+  if (quitCleanupStarted) return;
+  quitCleanupStarted = true;
+  const stopping = integrationService?.stop() ?? Promise.resolve();
+  void stopping.catch(() => undefined).finally(() => {
+    integrationService = null;
+    quitAfterCleanup = true;
+    app.quit();
+  });
 });
 
 app.on("window-all-closed", () => {

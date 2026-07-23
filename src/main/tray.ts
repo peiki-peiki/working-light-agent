@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, Tray, nativeImage } from "electron";
 import { Store } from "../shared/store";
 
-export function createTray(window: BrowserWindow, store: Store): Tray {
+export function createTray(window: BrowserWindow, store: Store, onOpenSettings: () => void = () => undefined): Tray {
   const image = nativeImage.createEmpty();
   const tray = new Tray(image);
   tray.setToolTip("Code Agent Traffic Light");
@@ -14,6 +14,10 @@ export function createTray(window: BrowserWindow, store: Store): Tray {
       {
         label: "隐藏窗口",
         click: () => window.hide()
+      },
+      {
+        label: "设置",
+        click: onOpenSettings
       },
       { type: "separator" },
       {
