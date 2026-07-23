@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildApprovalCard,
   buildQuestionCard,
@@ -52,6 +52,25 @@ describe("splitFeishuText", () => {
 
   it("rejects a byte limit too small for one grapheme", () => {
     expect(() => splitFeishuText("👨‍👩‍👧‍👦", 35)).toThrow("at least 36");
+  });
+
+  it("measures each grapheme once for large text", () => {
+    const text = "a".repeat(2_000);
+    const stringify = vi.spyOn(JSON, "stringify");
+    let chunks: string[] = [];
+    let measuredTextLength = 0;
+    try {
+      chunks = splitFeishuText(text, 2_011);
+      measuredTextLength = stringify.mock.calls.reduce((total, [value]) => {
+        const measured = value as { text?: unknown };
+        return total + (typeof measured.text === "string" ? measured.text.length : 0);
+      }, 0);
+    } finally {
+      stringify.mockRestore();
+    }
+
+    expect(chunks).toEqual([text]);
+    expect(measuredTextLength).toBeLessThanOrEqual(text.length);
   });
 });
 

@@ -126,6 +126,75 @@ describe("FeishuClient", () => {
     expect(harness.apiClients[0].getChat).toHaveBeenCalledTimes(1);
   });
 
+  it("shares an in-flight chat lookup and delivers concurrent messages in order", async () => {
+    const harness = createHarness();
+    let resolveLookup: ((value: { code: number; data: { name: string } }) => void) | undefined;
+    const lookup = new Promise<{ code: number; data: { name: string } }>((resolve) => {
+      resolveLookup = resolve;
+    });
+    const client = new FeishuClient(harness.dependencies);
+    const messageIds: string[] = [];
+    client.onMessage((message) => messageIds.push(message.messageId));
+    await client.start(credentials);
+    harness.apiClients[0].getChat.mockReturnValue(lookup);
+    const receive = harness.handlers["im.message.receive_v1"];
+    const event = {
+      sender: { sender_id: { open_id: "ou_sender" } },
+      message: {
+        message_id: "om_first",
+        chat_id: "oc_chat",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "first" })
+      }
+    };
+
+    const first = receive(event);
+    const second = receive({ ...event, message: { ...event.message, message_id: "om_second", content: JSON.stringify({ text: "second" }) } });
+    await Promise.resolve();
+    expect(harness.apiClients[0].getChat).toHaveBeenCalledTimes(1);
+    resolveLookup?.({ code: 0, data: { name: "研发群" } });
+    await Promise.all([second, first]);
+
+    expect(messageIds).toEqual(["om_first", "om_second"]);
+  });
+
+  it("preserves receive order when independent chat lookups resolve in reverse", async () => {
+    const harness = createHarness();
+    let resolveFirst: ((value: { code: number; data: { name: string } }) => void) | undefined;
+    let resolveSecond: ((value: { code: number; data: { name: string } }) => void) | undefined;
+    const firstLookup = new Promise<{ code: number; data: { name: string } }>((resolve) => { resolveFirst = resolve; });
+    const secondLookup = new Promise<{ code: number; data: { name: string } }>((resolve) => { resolveSecond = resolve; });
+    const client = new FeishuClient(harness.dependencies);
+    const messageIds: string[] = [];
+    client.onMessage((message) => messageIds.push(message.messageId));
+    await client.start(credentials);
+    harness.apiClients[0].getChat.mockImplementation(({ path }) =>
+      path.chat_id === "oc_first" ? firstLookup : secondLookup);
+    const receive = harness.handlers["im.message.receive_v1"];
+    const makeEvent = (messageId: string, chatId: string) => ({
+      sender: { sender_id: { open_id: "ou_sender" } },
+      message: {
+        message_id: messageId,
+        chat_id: chatId,
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: messageId })
+      }
+    });
+
+    const first = receive(makeEvent("om_first", "oc_first"));
+    const second = receive(makeEvent("om_second", "oc_second"));
+    resolveSecond?.({ code: 0, data: { name: "第二群" } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(messageIds).toEqual([]);
+    resolveFirst?.({ code: 0, data: { name: "第一群" } });
+    await Promise.all([first, second]);
+
+    expect(messageIds).toEqual(["om_first", "om_second"]);
+  });
+
   it("falls back safely when chat lookup fails", async () => {
     const harness = createHarness();
     const client = new FeishuClient(harness.dependencies);

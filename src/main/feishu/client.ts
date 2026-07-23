@@ -128,11 +128,13 @@ export class FeishuClient {
   private readonly cardActionListeners = new Set<(action: FeishuCardAction) => void>();
   private readonly statusListeners = new Set<(status: FeishuConnectionStatus) => void>();
   private readonly chatNames = new Map<string, string>();
+  private readonly chatNameLookups = new Map<string, { generation: number; promise: Promise<string> }>();
   private apiClient?: FeishuApiClientAdapter;
   private dispatcher?: FeishuEventDispatcherAdapter;
   private webSocket?: FeishuWebSocketAdapter;
   private generation = 0;
   private status: FeishuConnectionStatus = { state: "disabled" };
+  private messageDelivery = Promise.resolve();
 
   constructor(private readonly dependencies: FeishuClientDependencies = defaultDependencies) {}
 
@@ -142,6 +144,9 @@ export class FeishuClient {
     this.apiClient = undefined;
     this.dispatcher = undefined;
     this.webSocket = undefined;
+    this.chatNames.clear();
+    this.chatNameLookups.clear();
+    this.messageDelivery = Promise.resolve();
     previousWebSocket?.close();
     try {
       assertCredentials(credentials);
@@ -195,6 +200,9 @@ export class FeishuClient {
     this.apiClient = undefined;
     this.dispatcher = undefined;
     this.webSocket = undefined;
+    this.chatNames.clear();
+    this.chatNameLookups.clear();
+    this.messageDelivery = Promise.resolve();
     webSocket?.close();
     this.setStatus({ state: "disabled" });
   }
@@ -280,15 +288,23 @@ export class FeishuClient {
       return;
     }
     if (!isRecord(content) || !isString(content.text)) return;
-    const chatName = await this.readChatName(generation, message.chat_id);
-    if (generation !== this.generation) return;
-    this.emit(this.messageListeners, {
-      messageId: message.message_id,
-      chatId: message.chat_id,
-      chatName,
-      senderId,
-      text: content.text
+    const messageId = message.message_id;
+    const chatId = message.chat_id;
+    const text = content.text;
+    const chatName = this.readChatName(generation, chatId);
+    const delivery = this.messageDelivery.then(async () => {
+      const resolvedChatName = await chatName;
+      if (generation !== this.generation) return;
+      this.emit(this.messageListeners, {
+        messageId,
+        chatId,
+        chatName: resolvedChatName,
+        senderId,
+        text
+      });
     });
+    this.messageDelivery = delivery.catch(() => undefined);
+    return delivery;
   }
 
   private handleCardAction(generation: number, event: unknown): void {
@@ -310,9 +326,21 @@ export class FeishuClient {
     this.emit(this.cardActionListeners, { chatId, senderId, action, interactionId });
   }
 
-  private async readChatName(generation: number, chatId: string): Promise<string> {
+  private readChatName(generation: number, chatId: string): Promise<string> {
     const cached = this.chatNames.get(chatId);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return Promise.resolve(cached);
+    const inFlight = this.chatNameLookups.get(chatId);
+    if (inFlight?.generation === generation) return inFlight.promise;
+    const promise = this.fetchChatName(generation, chatId);
+    const lookup = { generation, promise };
+    this.chatNameLookups.set(chatId, lookup);
+    void promise.then(() => {
+      if (this.chatNameLookups.get(chatId) === lookup) this.chatNameLookups.delete(chatId);
+    });
+    return promise;
+  }
+
+  private async fetchChatName(generation: number, chatId: string): Promise<string> {
     const apiClient = this.apiClient;
     if (!apiClient) return "";
     try {

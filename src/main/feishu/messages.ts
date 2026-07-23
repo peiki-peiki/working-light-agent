@@ -58,8 +58,8 @@ function graphemes(text: string): string[] {
   return Array.from(new Segmenter(undefined, { granularity: "grapheme" }).segment(text), ({ segment }) => segment);
 }
 
-function serializedTextBytes(text: string): number {
-  return Buffer.byteLength(JSON.stringify({ text }), "utf8");
+function serializedContentBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
 }
 
 export function splitFeishuText(text: string, maxSerializedBytes: number): string[] {
@@ -68,23 +68,34 @@ export function splitFeishuText(text: string, maxSerializedBytes: number): strin
   if (text.length === 0) return [];
 
   const remaining = graphemes(text);
+  const fixedBytes = Buffer.byteLength(JSON.stringify({ text: "" }), "utf8");
+  const byteLengths = remaining.map(serializedContentBytes);
   const chunks: string[] = [];
-  for (let offset = 0; offset < remaining.length; ) {
-    let end = offset;
-    let lastNewline = -1;
-    while (end < remaining.length) {
-      const candidate = remaining.slice(offset, end + 1).join("");
-      if (serializedTextBytes(candidate) > maxSerializedBytes) break;
-      end++;
+  let offset = 0;
+  let end = 0;
+  let contentBytes = 0;
+  let lastNewline = -1;
+  while (offset < remaining.length) {
+    while (end < remaining.length && fixedBytes + contentBytes + byteLengths[end] <= maxSerializedBytes) {
+      contentBytes += byteLengths[end];
+      end += 1;
       if (remaining[end - 1].includes("\n")) lastNewline = end;
     }
     if (end === offset) {
-      const required = serializedTextBytes(remaining[offset]);
+      const required = fixedBytes + byteLengths[offset];
       throw new Error(`maxSerializedBytes must be at least ${required} bytes for one grapheme`);
     }
-    if (end < remaining.length && lastNewline > offset) end = lastNewline;
-    chunks.push(remaining.slice(offset, end).join(""));
-    offset = end;
+    if (end === remaining.length) {
+      chunks.push(remaining.slice(offset).join(""));
+      break;
+    }
+    const split = lastNewline > offset ? lastNewline : end;
+    chunks.push(remaining.slice(offset, split).join(""));
+    while (offset < split) {
+      contentBytes -= byteLengths[offset];
+      offset += 1;
+    }
+    lastNewline = -1;
   }
   return chunks;
 }
