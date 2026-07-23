@@ -86,6 +86,17 @@ describe("integration store", () => {
     expect((await store.readBindings()).bindings.oc_1).toBeUndefined();
   });
 
+  it("serializes concurrent binding saves without losing data", async () => {
+    const store = createIntegrationStore(pathsFor(tempDir));
+
+    await Promise.all([
+      store.saveBinding({ chatId: "oc_1", chatName: "项目群", workDir: "/repo/one", updatedAt: 10_000 }),
+      store.saveBinding({ chatId: "oc_2", chatName: "发布群", workDir: "/repo/two", updatedAt: 10_001 })
+    ]);
+
+    expect(Object.keys((await store.readBindings()).bindings).sort()).toEqual(["oc_1", "oc_2"]);
+  });
+
   it("deduplicates messages until their record expires", async () => {
     let now = 10_000;
     const store = createIntegrationStore(pathsFor(tempDir), () => now);
@@ -94,6 +105,17 @@ describe("integration store", () => {
     expect(await store.markMessageSeen("m1", 60_000)).toBe(false);
     now = 70_001;
     expect(await store.markMessageSeen("m1", 60_000)).toBe(true);
+  });
+
+  it("accepts a concurrently delivered message only once", async () => {
+    const store = createIntegrationStore(pathsFor(tempDir), () => 10_000);
+
+    const results = await Promise.all([
+      store.markMessageSeen("m1", 60_000),
+      store.markMessageSeen("m1", 60_000)
+    ]);
+
+    expect(results.sort()).toEqual([false, true]);
   });
 
   it("retains at most 500 unexpired message records", async () => {
@@ -105,6 +127,15 @@ describe("integration store", () => {
     }
 
     expect(await store.markMessageSeen("m0", 60_000)).toBe(true);
+    expect(await store.markMessageSeen("m500", 60_000)).toBe(false);
+  });
+
+  it("retains the newly accepted message when all expiry times match", async () => {
+    const store = createIntegrationStore(pathsFor(tempDir), () => 10_000);
+    for (let index = 0; index <= 500; index += 1) {
+      expect(await store.markMessageSeen(`m${index}`, 60_000)).toBe(true);
+    }
+
     expect(await store.markMessageSeen("m500", 60_000)).toBe(false);
   });
 });

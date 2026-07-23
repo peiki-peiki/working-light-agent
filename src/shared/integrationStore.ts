@@ -54,6 +54,16 @@ async function readSafely<T>(filePath: string, fallback: T, normalize: (value: u
 export function createIntegrationStore(paths: AppPaths = getAppPaths(), now: () => number = Date.now): IntegrationStore {
   const emptyBindings = (): ChatBindings => normalizeChatBindings(undefined);
   const emptyRuntime = (): IntegrationRuntime => normalizeRuntime(undefined);
+  let mutationQueue: Promise<void> = Promise.resolve();
+
+  function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = mutationQueue.then(operation, operation);
+    mutationQueue = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
 
   async function readPreferences(): Promise<IntegrationPreferences> {
     return readSafely(paths.integrationPreferencesFile, normalizeIntegrationPreferences(undefined), normalizeIntegrationPreferences);
@@ -70,44 +80,55 @@ export function createIntegrationStore(paths: AppPaths = getAppPaths(), now: () 
   return {
     readPreferences,
     async writePreferences(value) {
-      await atomicWriteJson(paths.integrationPreferencesFile, normalizeIntegrationPreferences(value));
+      await enqueueMutation(() =>
+        atomicWriteJson(paths.integrationPreferencesFile, normalizeIntegrationPreferences(value))
+      );
     },
     readBindings,
     async saveBinding(binding) {
-      const current = await readBindings();
-      await writeBindings({ version: 1, bindings: { ...current.bindings, [binding.chatId]: binding } });
+      await enqueueMutation(async () => {
+        const current = await readBindings();
+        await writeBindings({ version: 1, bindings: { ...current.bindings, [binding.chatId]: binding } });
+      });
     },
     async removeBinding(chatId) {
-      const current = await readBindings();
-      delete current.bindings[chatId];
-      await writeBindings(current);
+      await enqueueMutation(async () => {
+        const current = await readBindings();
+        delete current.bindings[chatId];
+        await writeBindings(current);
+      });
     },
     async setThreadId(chatId, threadId) {
-      const current = await readBindings();
-      const binding = current.bindings[chatId];
-      if (!binding) {
-        return;
-      }
-      await writeBindings({
-        version: 1,
-        bindings: { ...current.bindings, [chatId]: { ...binding, threadId, updatedAt: now() } }
+      await enqueueMutation(async () => {
+        const current = await readBindings();
+        const binding = current.bindings[chatId];
+        if (!binding) {
+          return;
+        }
+        await writeBindings({
+          version: 1,
+          bindings: { ...current.bindings, [chatId]: { ...binding, threadId, updatedAt: now() } }
+        });
       });
     },
     async markMessageSeen(messageId, ttlMs) {
-      const currentTime = now();
-      const runtime = await readSafely(paths.integrationRuntimeFile, emptyRuntime(), normalizeRuntime);
-      const unexpired = Object.entries(runtime.seenMessages).filter(([, expiresAt]) => expiresAt > currentTime);
-      if (unexpired.some(([seenMessageId]) => seenMessageId === messageId)) {
-        return false;
-      }
+      return enqueueMutation(async () => {
+        const currentTime = now();
+        const runtime = await readSafely(paths.integrationRuntimeFile, emptyRuntime(), normalizeRuntime);
+        const unexpired = Object.entries(runtime.seenMessages).filter(([, expiresAt]) => expiresAt > currentTime);
+        if (unexpired.some(([seenMessageId]) => seenMessageId === messageId)) {
+          return false;
+        }
 
-      unexpired.push([messageId, currentTime + Math.max(0, ttlMs)]);
-      unexpired.sort((left, right) => right[1] - left[1]);
-      await atomicWriteJson(paths.integrationRuntimeFile, {
-        version: 1,
-        seenMessages: Object.fromEntries(unexpired.slice(0, 500))
+        unexpired.sort((left, right) => right[1] - left[1]);
+        const retained = unexpired.slice(0, 499);
+        retained.push([messageId, currentTime + Math.max(0, ttlMs)]);
+        await atomicWriteJson(paths.integrationRuntimeFile, {
+          version: 1,
+          seenMessages: Object.fromEntries(retained)
+        });
+        return true;
       });
-      return true;
     }
   };
 }
