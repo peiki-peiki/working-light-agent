@@ -120,6 +120,27 @@ describe("CodexAppServerClient", () => {
     const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
   });
 
+  it("keeps an approval pending when its response write throws so it can be retried", async () => {
+    const h = harness();
+    await start(h);
+    h.request("approval-1", "item/commandExecution/requestApproval", {
+      threadId: "t", turnId: "v", itemId: "i", startedAtMs: 1
+    });
+    const transport = (h.client as unknown as {
+      transport: { respond(id: string | number, result: unknown): void }
+    }).transport;
+    const originalRespond = transport.respond.bind(transport);
+    vi.spyOn(transport, "respond")
+      .mockImplementationOnce(() => { throw new Error("response write failed"); })
+      .mockImplementation(originalRespond);
+
+    expect(() => h.client.resolveApproval("approval-1", "accept")).toThrow("response write failed");
+    expect(() => h.client.resolveApproval("approval-1", "accept")).not.toThrow();
+
+    expect(h.outbound.at(-1)).toEqual({ id: "approval-1", result: { decision: "accept" } });
+    const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
+  });
+
   it("maps request_user_input and responds using question IDs", async () => {
     const h = harness();
     await start(h);
@@ -130,6 +151,30 @@ describe("CodexAppServerClient", () => {
     h.client.resolveQuestion(9, ["Safe"]);
     expect(h.outbound[2]).toEqual({ id: 9, result: { answers: { choice: { answers: ["Safe"] } } } });
     expect(() => h.client.resolveQuestion(9, ["Fast"])).toThrow("Unknown question request");
+    const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
+  });
+
+  it("keeps a question pending when its response write throws so it can be retried", async () => {
+    const h = harness();
+    await start(h);
+    h.request("question-1", "item/tool/requestUserInput", {
+      threadId: "t", turnId: "v", itemId: "i",
+      questions: [{ id: "mode", header: "Mode", question: "Mode?" }]
+    });
+    const transport = (h.client as unknown as {
+      transport: { respond(id: string | number, result: unknown): void }
+    }).transport;
+    const originalRespond = transport.respond.bind(transport);
+    vi.spyOn(transport, "respond")
+      .mockImplementationOnce(() => { throw new Error("response write failed"); })
+      .mockImplementation(originalRespond);
+
+    expect(() => h.client.resolveQuestion("question-1", { mode: ["safe"] })).toThrow("response write failed");
+    expect(() => h.client.resolveQuestion("question-1", { mode: ["safe"] })).not.toThrow();
+
+    expect(h.outbound.at(-1)).toEqual({
+      id: "question-1", result: { answers: { mode: { answers: ["safe"] } } }
+    });
     const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
   });
 

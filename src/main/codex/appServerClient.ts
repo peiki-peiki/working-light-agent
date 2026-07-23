@@ -149,8 +149,8 @@ export class CodexAppServerClient {
     const pending = this.approvals.get(requestId);
     if (!pending || (kind && pending.kind !== kind)) throw new Error(`Unknown approval request: ${String(requestId)}`);
     if (!pending.availableDecisions.includes(decision)) throw new Error(`Decision ${decision} is not available`);
-    this.approvals.delete(requestId);
     this.requireTransport().respond(requestId, { decision });
+    this.approvals.delete(requestId);
   }
 
   resolveQuestion(requestId: RpcId, answerInput: QuestionAnswers | string[], kind: "question" = "question"): void {
@@ -165,10 +165,10 @@ export class CodexAppServerClient {
         Object.values(answers).some((value) => !Array.isArray(value) || !value.every(isString))) {
       throw new Error("Question response must contain exactly one answer entry for every questionId");
     }
-    this.questions.delete(requestId);
     this.requireTransport().respond(requestId, {
       answers: Object.fromEntries(Object.entries(answers).map(([id, values]) => [id, { answers: values }]))
     });
+    this.questions.delete(requestId);
   }
 
   onEvent(listener: (event: CodexManagedEvent) => void): () => void {
