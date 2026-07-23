@@ -45,6 +45,16 @@ async function start(h: ReturnType<typeof harness>) {
 }
 
 describe("CodexAppServerClient", () => {
+  it("exposes the app-server user agent returned by initialize", async () => {
+    const h = harness();
+    const pending = h.client.start();
+    h.reply(1, { userAgent: "codex-cli/0.101.0" });
+    await pending;
+
+    expect(h.client.getVersion()).toBe("codex-cli/0.101.0");
+    const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;
+  });
+
   it("initializes once, uses fixed app-server arguments, and stops idempotently", async () => {
     const h = harness();
     const first = h.client.start();

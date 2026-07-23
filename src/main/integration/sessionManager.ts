@@ -9,6 +9,7 @@ import type {
   SessionManagerOptions,
   SessionSnapshot
 } from "./types";
+import type { ManagedTurnState } from "../../shared/integration";
 
 interface WorkItem {
   prompt: string;
@@ -51,6 +52,12 @@ export class SessionManager {
     this.unsubscribe = options.codex.onEvent?.((event) => {
       void this.handleCodexEvent(event).catch(() => undefined);
     });
+  }
+
+  getTurnState(chatId: string): ManagedTurnState {
+    const session = this.sessions.get(chatId);
+    if (!session?.active) return "idle";
+    return session.pendingInteraction || session.phase === "waiting" ? "waiting" : "working";
   }
 
   dispose(): void {

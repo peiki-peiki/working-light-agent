@@ -52,6 +52,7 @@ export class CodexAppServerClient {
   private generation = 0;
   private nextPendingTurn = 1;
   private terminationHandled = false;
+  private serverVersion?: string;
 
   constructor(options: ClientOptions = {}) {
     this.spawnProcess = options.spawnProcess ?? ((command, args, spawnOptions) => spawn(command, [...args], spawnOptions));
@@ -64,6 +65,7 @@ export class CodexAppServerClient {
     if (this.transport && !this.starting) return Promise.resolve();
     if (this.starting) return this.starting;
     const generation = ++this.generation;
+    this.serverVersion = undefined;
     this.terminationHandled = false;
     this.terminalTurns.clear();
     const child = this.spawnProcess(this.executable, ["app-server", "--listen", "stdio://"], { shell: false });
@@ -79,8 +81,14 @@ export class CodexAppServerClient {
     const initialization = transport.request("initialize", {
       clientInfo: { name: "code-agent-traffic-light", version: "0.1.0" },
       capabilities: { experimentalApi: true }
-    }).then(() => {
+    }).then((result: unknown) => {
       if (!this.isCurrent(generation, transport, child)) throw new Error("Codex app-server stopped during initialization");
+      if (isRecord(result)) {
+        const version = isString(result.version) && result.version.trim()
+          ? result.version
+          : isString(result.userAgent) && result.userAgent.trim() ? result.userAgent : undefined;
+        this.serverVersion = version;
+      }
       child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
     }).catch((error: unknown) => {
       const reason = error instanceof Error ? error : new Error(String(error));
@@ -91,6 +99,10 @@ export class CodexAppServerClient {
     });
     this.starting = initialization;
     return initialization;
+  }
+
+  getVersion(): string | undefined {
+    return this.serverVersion;
   }
 
   stop(): Promise<void> {

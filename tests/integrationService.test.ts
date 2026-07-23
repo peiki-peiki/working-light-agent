@@ -5,6 +5,7 @@ import type {
   ChatBindings,
   IntegrationPreferences
 } from "../src/shared/integration";
+import type { FeishuInboundMessage } from "../src/main/feishu/types";
 import { DEFAULT_INTEGRATION_PREFERENCES } from "../src/shared/integration";
 import {
   IntegrationService,
@@ -25,12 +26,13 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
   };
   let bindings: ChatBindings = { version: 1, bindings: {} };
   const calls: string[] = [];
-  const messageListeners = new Set<(message: never) => void>();
+  const messageListeners = new Set<(message: FeishuInboundMessage) => void>();
   const actionListeners = new Set<(action: never) => void>();
   const statusListeners = new Set<(status: { state: "disabled" | "connecting" | "connected" | "error"; error?: string }) => void>();
   const codex = {
     start: vi.fn(async () => { calls.push("codex:start"); }),
     stop: vi.fn(async () => { calls.push("codex:stop"); }),
+    getVersion: vi.fn(() => "codex-cli/0.101.0"),
     startThread: vi.fn(),
     resumeThread: vi.fn(),
     startTurn: vi.fn(),
@@ -46,7 +48,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     sendText: vi.fn(),
     sendCard: vi.fn(),
     updateCard: vi.fn(),
-    onMessage: vi.fn((listener: (message: never) => void) => {
+    onMessage: vi.fn((listener: (message: FeishuInboundMessage) => void) => {
       messageListeners.add(listener);
       return () => messageListeners.delete(listener);
     }),
@@ -63,6 +65,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     handleMessage: vi.fn(async () => undefined),
     handleCardAction: vi.fn(async () => undefined),
     rebind: vi.fn(async () => undefined),
+    getTurnState: vi.fn(() => "idle" as const),
     dispose: vi.fn()
   };
   let capturedStateSink: Parameters<IntegrationServiceDependencies["createSessionManager"]>[0]["stateSink"] | undefined;
@@ -109,11 +112,67 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     get preferences() { return preferences; },
     get bindings() { return bindings; },
     get stateSink() { return capturedStateSink; }
-    ,get sessionStore() { return capturedStore; }
+    ,get sessionStore() { return capturedStore; },
+    emitMessage(message: FeishuInboundMessage) {
+      for (const listener of messageListeners) listener(message);
+    }
   };
 }
 
 describe("IntegrationService", () => {
+  it("returns the Codex version exposed by the initialized client", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    });
+    await harness.service.start();
+
+    expect((await harness.service.getStatus()).status.codexVersion).toBe("codex-cli/0.101.0");
+  });
+
+  it("discovers unbound chats without blocking message handling", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    });
+    await harness.service.start();
+    const message = {
+      messageId: "m-discovered",
+      chatId: "chat-new",
+      chatName: "新群",
+      senderId: "user-a",
+      text: "请处理"
+    };
+
+    harness.emitMessage(message);
+
+    expect((await harness.service.getStatus()).discoveredChats).toContainEqual({
+      chatId: "chat-new",
+      chatName: "新群"
+    });
+    expect(harness.manager.handleMessage).toHaveBeenCalledWith(message);
+  });
+
+  it("unions stored bindings into discovered chats and reports each active turn", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    });
+    harness.bindings.bindings["chat-bound"] = {
+      chatId: "chat-bound", chatName: "已绑定群", workDir: "/repo", updatedAt: 1
+    };
+    harness.manager.getTurnState.mockReturnValue("waiting");
+    await harness.service.start();
+
+    const view = await harness.service.getStatus();
+
+    expect(view.discoveredChats).toContainEqual({ chatId: "chat-bound", chatName: "已绑定群" });
+    expect(view.status.turns["chat-bound"]).toBe("waiting");
+  });
+
   it("does not start clients when integration is disabled", async () => {
     const harness = createHarness();
     await harness.service.start();

@@ -30,11 +30,16 @@ const initialView: IntegrationView = {
       updatedAt: 1
     }
   ],
+  discoveredChats: [
+    { chatId: "oc_team", chatName: "研发一组" },
+    { chatId: "oc_new", chatName: "新群" }
+  ],
   status: {
     connection: "connected",
     botName: "工作灯",
     codexRunning: true,
-    turns: {}
+    codexVersion: "codex-cli/0.101.0",
+    turns: { oc_team: "waiting" }
   }
 };
 
@@ -114,6 +119,8 @@ describe("SettingsApp", () => {
     await user.click(screen.getByRole("tab", { name: "群与项目" }));
 
     expect(screen.getByText("群内所有成员均可提交任务和批准操作")).toBeTruthy();
+    expect(screen.getByText("等待操作")).toBeTruthy();
+    expect(screen.getByText("thread thread-12")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "添加根目录" }));
     expect(window.agentLight!.chooseDirectory).toHaveBeenCalled();
     expect(window.agentLight!.saveIntegrationPreferences).toHaveBeenCalledWith(
@@ -132,6 +139,20 @@ describe("SettingsApp", () => {
     expect(window.agentLight!.clearChatSession).toHaveBeenCalledWith("oc_team");
     await user.click(screen.getByRole("button", { name: "移除绑定 研发一组" }));
     expect(window.agentLight!.removeBinding).toHaveBeenCalledWith("oc_team");
+  });
+
+  it("binds a newly discovered chat", async () => {
+    const user = userEvent.setup();
+    render(<SettingsApp />);
+    await screen.findByRole("heading", { name: "飞书连接" });
+    await user.click(screen.getByRole("tab", { name: "群与项目" }));
+    await user.click(screen.getByRole("button", { name: "选择目录并绑定 新群" }));
+
+    expect(window.agentLight!.bindChat).toHaveBeenCalledWith({
+      chatId: "oc_new",
+      chatName: "新群",
+      workDir: "/workspace/new-project"
+    });
   });
 
   it("removes allowed roots after confirmation", async () => {
@@ -165,7 +186,7 @@ describe("SettingsApp", () => {
     await user.click(screen.getByRole("tab", { name: "Codex 设置" }));
 
     expect(screen.getByDisplayValue("/usr/local/bin/codex")).toBeTruthy();
-    expect(screen.getByText("版本未提供")).toBeTruthy();
+    expect(screen.getByText("codex-cli/0.101.0")).toBeTruthy();
     expect(screen.getByText("workspace-write + 交互审批")).toBeTruthy();
     expect(screen.getByRole("option", { name: "xhigh" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "重启 app-server" }));

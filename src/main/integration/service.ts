@@ -3,11 +3,13 @@ import type { Store } from "../../shared/store";
 import type {
   ChatBinding,
   ChatBindings,
+  DiscoveredChat,
   FeishuCredentialInput,
   IntegrationPreferences,
   IntegrationPreferencesInput,
   IntegrationStatus,
-  IntegrationView
+  IntegrationView,
+  ManagedTurnState
 } from "../../shared/integration";
 import type { IntegrationStore } from "../../shared/integrationStore";
 import { validateBoundDirectory } from "../../shared/pathPolicy";
@@ -25,6 +27,7 @@ import type { SecretStore } from "./secretStore";
 
 interface CodexServicePort extends CodexSessionPort {
   stop(): Promise<void>;
+  getVersion(): string | undefined;
 }
 
 interface FeishuServicePort {
@@ -43,6 +46,7 @@ interface SessionManagerPort {
   handleMessage(message: FeishuInboundMessage): Promise<void>;
   handleCardAction(action: FeishuCardAction): Promise<void>;
   rebind(binding: ChatBinding): Promise<void>;
+  getTurnState(chatId: string): ManagedTurnState;
   dispose(): void;
 }
 
@@ -96,6 +100,7 @@ export class IntegrationService {
   private activeManagedStateEpoch?: number;
   private managedStateGeneration = 0;
   private managedStateQueue: Promise<void> = Promise.resolve();
+  private readonly discoveredChats = new Map<string, DiscoveredChat>();
   private status: IntegrationStatus = {
     connection: "disabled",
     codexRunning: false,
@@ -254,7 +259,7 @@ export class IntegrationService {
     try {
       const appSecret = this.dependencies.secretStore.decryptString(current.encryptedAppSecret);
       await codex.start();
-      this.status = { ...this.status, codexRunning: true };
+      this.status = { ...this.status, codexRunning: true, codexVersion: codex.getVersion() };
       manager = this.dependencies.createSessionManager({
         codex,
         messenger: feishu,
@@ -264,6 +269,7 @@ export class IntegrationService {
         reasoningEffort: current.codex.reasoningEffort
       });
       subscriptions.push(feishu.onMessage((message) => {
+        this.discoveredChats.set(message.chatId, { chatId: message.chatId, chatName: message.chatName });
         void manager?.handleMessage(message).catch(() => undefined);
       }));
       subscriptions.push(feishu.onCardAction((action) => {
@@ -306,10 +312,21 @@ export class IntegrationService {
       this.dependencies.integrationStore.readBindings()
     ]);
     const { encryptedAppSecret: _encryptedAppSecret, ...visiblePreferences } = current;
+    const bindingList = Object.values(bindings.bindings);
+    const chats = new Map(this.discoveredChats);
+    for (const binding of bindingList) {
+      chats.set(binding.chatId, { chatId: binding.chatId, chatName: binding.chatName });
+    }
+    const discoveredChats = [...chats.values()];
+    const turns = Object.fromEntries(discoveredChats.map(({ chatId }) => [
+      chatId,
+      this.runtime?.manager.getTurnState(chatId) ?? "idle"
+    ]));
     return {
       preferences: { ...visiblePreferences, hasAppSecret: Boolean(current.encryptedAppSecret) },
-      bindings: Object.values(bindings.bindings),
-      status: { ...this.status, turns: { ...this.status.turns } }
+      bindings: bindingList,
+      discoveredChats,
+      status: { ...this.status, turns }
     };
   }
 

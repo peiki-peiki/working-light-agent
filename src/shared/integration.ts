@@ -31,11 +31,17 @@ export interface ChatBindings {
   bindings: Record<string, ChatBinding>;
 }
 
+export interface DiscoveredChat {
+  chatId: string;
+  chatName: string;
+}
+
 export interface IntegrationStatus {
   connection: IntegrationConnectionState;
   botName?: string;
   lastError?: string;
   codexRunning: boolean;
+  codexVersion?: string;
   turns: Record<string, ManagedTurnState>;
 }
 
@@ -55,6 +61,7 @@ export interface IntegrationPreferencesInput {
 export interface IntegrationView {
   preferences: Omit<IntegrationPreferences, "encryptedAppSecret"> & { hasAppSecret: boolean };
   bindings: ChatBinding[];
+  discoveredChats: DiscoveredChat[];
   status: IntegrationStatus;
 }
 

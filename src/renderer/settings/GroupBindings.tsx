@@ -14,9 +14,17 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const TURN_LABELS = {
+  idle: "空闲",
+  working: "执行中",
+  waiting: "等待操作",
+  error: "异常"
+} as const;
+
 export function GroupBindings({ view, api, onSave, onViewChange }: GroupBindingsProps) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const bindingsByChatId = new Map(view.bindings.map((binding) => [binding.chatId, binding]));
 
   function preferencesWithRoots(allowedDirectories: string[]): IntegrationPreferencesInput {
     return {
@@ -121,35 +129,47 @@ export function GroupBindings({ view, api, onSave, onViewChange }: GroupBindings
       <section className="settings-section" aria-labelledby="bindings-heading">
         <div className="section-heading">
           <h2 id="bindings-heading">群绑定</h2>
-          <span className="count-label">{view.bindings.length} 个</span>
+          <span className="count-label">{view.discoveredChats.length} 个</span>
         </div>
-        {view.bindings.length === 0 ? (
+        {view.discoveredChats.length === 0 ? (
           <p className="empty-copy">收到群消息后，可在此选择项目目录。</p>
         ) : (
           <div className="binding-list">
-            {view.bindings.map((binding) => (
-              <article className="binding-row" key={binding.chatId}>
+            {view.discoveredChats.map((chat) => {
+              const binding = bindingsByChatId.get(chat.chatId);
+              const chatName = chat.chatName || chat.chatId;
+              const turnState = view.status.turns[chat.chatId] ?? "idle";
+              return (
+              <article className="binding-row" key={chat.chatId}>
                 <div className="binding-copy">
                   <div className="binding-identity">
-                    <strong>{binding.chatName || binding.chatId}</strong>
-                    <code title={binding.chatId}>{binding.chatId}</code>
+                    <strong>{chatName}</strong>
+                    <code title={chat.chatId}>{chat.chatId}</code>
                   </div>
-                  <code title={binding.workDir}>{binding.workDir}</code>
-                  <span>{binding.threadId ? `会话 ${binding.threadId}` : "未建立会话"}</span>
+                  {binding ? <code title={binding.workDir}>{binding.workDir}</code> : <span>未绑定项目</span>}
+                  <span>{TURN_LABELS[turnState]}</span>
+                  <span>{binding?.threadId ? `thread ${binding.threadId}` : "未建立 thread"}</span>
                 </div>
                 <div className="binding-actions">
-                  <button className="button quiet compact" type="button" disabled={Boolean(busy)} aria-label={`重新绑定 ${binding.chatName || binding.chatId}`} onClick={() => rebind(binding.chatId, binding.chatName, binding.workDir)}>
-                    <Link aria-hidden="true" size={14} />重新绑定
-                  </button>
-                  <button className="icon-action" type="button" disabled={Boolean(busy) || !binding.threadId} aria-label={`清除会话 ${binding.chatName || binding.chatId}`} title="清除会话" onClick={() => clearSession(binding.chatId, binding.chatName)}>
-                    <RotateCcw aria-hidden="true" size={15} />
-                  </button>
-                  <button className="icon-action danger" type="button" disabled={Boolean(busy)} aria-label={`移除绑定 ${binding.chatName || binding.chatId}`} title="移除绑定" onClick={() => removeBinding(binding.chatId, binding.chatName)}>
-                    <Unlink aria-hidden="true" size={15} />
-                  </button>
+                  {binding ? <>
+                    <button className="button quiet compact" type="button" disabled={Boolean(busy)} aria-label={`重新绑定 ${chatName}`} onClick={() => rebind(binding.chatId, binding.chatName, binding.workDir)}>
+                      <Link aria-hidden="true" size={14} />重新绑定
+                    </button>
+                    <button className="icon-action" type="button" disabled={Boolean(busy) || !binding.threadId} aria-label={`清除会话 ${chatName}`} title="清除会话" onClick={() => clearSession(binding.chatId, binding.chatName)}>
+                      <RotateCcw aria-hidden="true" size={15} />
+                    </button>
+                    <button className="icon-action danger" type="button" disabled={Boolean(busy)} aria-label={`移除绑定 ${chatName}`} title="移除绑定" onClick={() => removeBinding(binding.chatId, binding.chatName)}>
+                      <Unlink aria-hidden="true" size={15} />
+                    </button>
+                  </> : (
+                    <button className="button quiet compact" type="button" disabled={Boolean(busy)} aria-label={`选择目录并绑定 ${chatName}`} onClick={() => rebind(chat.chatId, chat.chatName, "")}>
+                      <Link aria-hidden="true" size={14} />选择目录并绑定
+                    </button>
+                  )}
                 </div>
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

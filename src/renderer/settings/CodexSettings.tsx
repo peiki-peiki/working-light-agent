@@ -87,7 +87,7 @@ export function CodexSettings({ view, api, onSave, onViewChange }: CodexSettings
       <section className="settings-section" aria-labelledby="codex-runtime-heading">
         <h2 id="codex-runtime-heading">运行环境</h2>
         <dl className="runtime-details">
-          <div><dt>版本</dt><dd>版本未提供</dd></div>
+          <div><dt>版本</dt><dd>{view.status.codexVersion || "未知"}</dd></div>
           <div><dt>app-server</dt><dd>{view.status.codexRunning ? "运行中" : "未运行"}</dd></div>
         </dl>
       </section>
