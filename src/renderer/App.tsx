@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Minus, Volume2, VolumeX, X } from "lucide-react";
+import { Minus, Settings, Volume2, VolumeX, X } from "lucide-react";
 import type { AgentDetection } from "../shared/detector";
 import { AgentId, AgentState, AppState, Preferences, createDefaultState, DEFAULT_PREFERENCES } from "../shared/state";
 import AgentColumn from "./components/AgentColumn";
@@ -101,6 +101,7 @@ export default function App(): JSX.Element {
   const [state, setState] = useState<AppState>(createDefaultState());
   const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [detections, setDetections] = useState<AgentDetection[]>([]);
+  const [settingsNeedAttention, setSettingsNeedAttention] = useState(true);
 
   useEffect(() => {
     let mounted = true;
@@ -115,6 +116,31 @@ export default function App(): JSX.Element {
       offState?.();
       offDetections?.();
       offSound?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+
+    async function pollIntegration(): Promise<void> {
+      try {
+        const view = await window.agentLight?.getIntegrationView?.();
+        if (mounted && view) {
+          const configured = Boolean(view.preferences.appId && view.preferences.hasAppSecret);
+          setSettingsNeedAttention(!configured || view.status.connection === "error");
+        }
+      } catch {
+        if (mounted) {
+          setSettingsNeedAttention(true);
+        }
+      }
+    }
+
+    void pollIntegration();
+    const timer = window.setInterval(() => void pollIntegration(), 5_000);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
     };
   }, []);
 
@@ -145,6 +171,16 @@ export default function App(): JSX.Element {
         )}
       </section>
       <div className="window-controls" aria-label="窗口控制">
+        <button
+          className="icon-button settings-button"
+          type="button"
+          aria-label="设置"
+          title="设置"
+          onClick={() => window.agentLight?.openSettings()}
+        >
+          <Settings size={13} />
+          {settingsNeedAttention ? <span className="settings-attention" data-testid="settings-attention" aria-hidden="true" /> : null}
+        </button>
         <button className="icon-button" type="button" aria-label={preferences.muted ? "取消静音" : "静音"} onClick={toggleMuted}>
           {preferences.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
         </button>

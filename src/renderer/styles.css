@@ -259,7 +259,7 @@ button {
   position: relative;
   z-index: 1;
   display: flex;
-  width: 76px;
+  width: 102px;
   flex: 0 0 auto;
   align-items: center;
   gap: 4px;
@@ -267,7 +267,6 @@ button {
   pointer-events: none;
   transform: translateX(8px);
   transition:
-    width 180ms ease,
     opacity 160ms ease,
     transform 180ms ease;
   -webkit-app-region: no-drag;
@@ -281,6 +280,7 @@ button {
 }
 
 .icon-button {
+  position: relative;
   display: grid;
   width: 22px;
   height: 22px;
@@ -295,6 +295,19 @@ button {
     background 160ms ease,
     color 160ms ease,
     box-shadow 160ms ease;
+}
+
+.settings-attention {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 50%;
+  background: var(--red);
+  box-shadow: 0 0 4px rgba(239, 68, 68, 0.45);
+  pointer-events: none;
 }
 
 .icon-button:hover,

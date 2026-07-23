@@ -2,8 +2,8 @@ import path from "node:path";
 import { BrowserWindow, screen } from "electron";
 
 export const FLOATING_WINDOW_HEIGHT = 68;
-export const SINGLE_AGENT_WINDOW_WIDTH = 202;
-export const DOUBLE_AGENT_WINDOW_WIDTH = 292;
+export const SINGLE_AGENT_WINDOW_WIDTH = 228;
+export const DOUBLE_AGENT_WINDOW_WIDTH = 318;
 
 function log(message: string): void {
   console.log(`[agent-light:main] ${message}`);
