@@ -37,6 +37,7 @@ export class JsonRpcTransport {
     (id: RpcId, method: string, params: unknown) => void
   >();
   private readonly protocolErrorListeners = new Set<(error: Error) => void>();
+  private readonly closeListeners = new Set<(error: Error) => void>();
   private readonly debug: (message: string) => void;
   private nextId = 1;
   private buffer = "";
@@ -103,6 +104,15 @@ export class JsonRpcTransport {
     return () => this.protocolErrorListeners.delete(listener);
   }
 
+  onClose(listener: (error: Error) => void): () => void {
+    if (this.closedError) {
+      listener(this.closedError);
+      return () => undefined;
+    }
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   close(error: Error = new Error("JSON-RPC transport closed")): void {
     this.finishClose(error);
   }
@@ -126,9 +136,11 @@ export class JsonRpcTransport {
       pending.reject(error);
     }
     this.pending.clear();
+    for (const listener of this.closeListeners) listener(error);
     this.notificationListeners.clear();
     this.requestListeners.clear();
     this.protocolErrorListeners.clear();
+    this.closeListeners.clear();
 
     if (physicallyClosed !== this.input) this.installLateErrorGuard(this.input);
     if (

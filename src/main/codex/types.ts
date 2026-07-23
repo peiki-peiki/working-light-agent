@@ -4,13 +4,16 @@ export type RpcId = string | number;
 
 export type CodexManagedEvent =
   | { type: "text"; threadId: string; turnId: string; text: string }
-  | { type: "approval"; requestId: RpcId; threadId: string; turnId: string; summary: string }
-  | { type: "question"; requestId: RpcId; threadId: string; turnId: string; prompt: string; options?: string[] }
+  | { type: "approval"; requestId: RpcId; threadId: string; turnId: string; summary: string; kind?: ApprovalKind; availableDecisions?: ApprovalDecision[] }
+  | { type: "question"; requestId: RpcId; threadId: string; turnId: string; prompt: string; options?: string[]; questions?: ManagedQuestion[] }
   | { type: "completed"; threadId: string; turnId: string }
   | { type: "failed"; threadId: string; turnId?: string; message: string };
 
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
+export type ApprovalKind = "command" | "fileChange";
+export interface ManagedQuestion { id: string; prompt: string; options?: string[]; isSecret: boolean }
+export type QuestionAnswers = Record<string, string[]>;
 
 export interface StartThreadOptions {
   cwd: string;
@@ -45,4 +48,8 @@ export interface SpawnedProcessLike {
   off(event: "error", listener: (error: Error) => void): this;
 }
 
-export type SpawnProcess = (command: string, args: readonly string[]) => SpawnedProcessLike;
+export type SpawnProcess = (
+  command: string,
+  args: readonly string[],
+  options: { shell: false }
+) => SpawnedProcessLike;

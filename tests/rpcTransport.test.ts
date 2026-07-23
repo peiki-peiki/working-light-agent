@@ -365,4 +365,18 @@ describe("JsonRpcTransport", () => {
     expect(internals.requestListeners.size).toBe(0);
     expect(internals.protocolErrorListeners.size).toBe(0);
   });
+
+  it("notifies close subscribers once with the closing error", () => {
+    const { input, transport } = createHarness();
+    const listener = vi.fn();
+    const unsubscribe = transport.onClose(listener);
+    const reason = new Error("server gone");
+
+    transport.close(reason);
+    input.emit("close");
+
+    expect(listener).toHaveBeenCalledOnce();
+    expect(listener).toHaveBeenCalledWith(reason);
+    unsubscribe();
+  });
 });
