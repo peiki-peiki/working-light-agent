@@ -173,6 +173,32 @@ describe("IntegrationService", () => {
     expect(view.status.turns["chat-bound"]).toBe("waiting");
   });
 
+  it("clears unbound discoveries when Feishu credentials change but keeps stored bindings", async () => {
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:old"
+    });
+    harness.bindings.bindings["chat-bound"] = {
+      chatId: "chat-bound", chatName: "已绑定群", workDir: "/repo", updatedAt: 1
+    };
+    await harness.service.start();
+    harness.emitMessage({
+      messageId: "m-old", chatId: "chat-old", chatName: "旧租户群", senderId: "user-a", text: "hello"
+    });
+
+    const view = await harness.service.applyPreferences({
+      enabled: true,
+      appId: "cli_1111111111111111",
+      appSecret: "new-secret",
+      allowedDirectories: [],
+      codex: DEFAULT_INTEGRATION_PREFERENCES.codex
+    });
+
+    expect(view.discoveredChats).toContainEqual({ chatId: "chat-bound", chatName: "已绑定群" });
+    expect(view.discoveredChats).not.toContainEqual({ chatId: "chat-old", chatName: "旧租户群" });
+  });
+
   it("does not start clients when integration is disabled", async () => {
     const harness = createHarness();
     await harness.service.start();

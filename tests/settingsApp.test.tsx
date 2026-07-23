@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import React from "react";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IntegrationView } from "../src/shared/integration";
@@ -198,5 +198,85 @@ describe("SettingsApp", () => {
     render(<SettingsApp />);
 
     expect((await screen.findByRole("alert")).textContent).toContain("读取失败");
+  });
+
+  it("polls for newly discovered chats and turn-state changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const updatedView: IntegrationView = {
+        ...initialView,
+        discoveredChats: [...initialView.discoveredChats, { chatId: "oc_live", chatName: "实时群" }],
+        status: { ...initialView.status, turns: { ...initialView.status.turns, oc_live: "working" } }
+      };
+      vi.mocked(window.agentLight!.getIntegrationView)
+        .mockResolvedValueOnce(initialView)
+        .mockResolvedValueOnce(updatedView);
+      render(<SettingsApp />);
+      await act(async () => { await Promise.resolve(); });
+      fireEvent.click(screen.getByRole("tab", { name: "群与项目" }));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+
+      expect(screen.getByText("实时群")).toBeTruthy();
+      expect(screen.getByText("执行中")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the integration polling timer on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = window.agentLight!;
+      const clearInterval = vi.spyOn(window, "clearInterval");
+      const rendered = render(<SettingsApp />);
+      await act(async () => { await Promise.resolve(); });
+
+      rendered.unmount();
+      await vi.advanceTimersByTimeAsync(4_000);
+
+      expect(clearInterval).toHaveBeenCalled();
+      expect(api.getIntegrationView).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps polling single-flight and does not overwrite an action with an older response", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePoll: ((view: IntegrationView) => void) | undefined;
+      const staleView: IntegrationView = {
+        ...initialView,
+        discoveredChats: [...initialView.discoveredChats, { chatId: "oc_stale", chatName: "旧轮询群" }]
+      };
+      const actionView: IntegrationView = {
+        ...initialView,
+        discoveredChats: [...initialView.discoveredChats, { chatId: "oc_action", chatName: "动作结果群" }]
+      };
+      const api = window.agentLight!;
+      vi.mocked(api.getIntegrationView)
+        .mockResolvedValueOnce(initialView)
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvePoll = resolve; }));
+      vi.mocked(api.bindChat).mockResolvedValueOnce(actionView);
+      render(<SettingsApp />);
+      await act(async () => { await Promise.resolve(); });
+      fireEvent.click(screen.getByRole("tab", { name: "群与项目" }));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+      expect(api.getIntegrationView).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "选择目录并绑定 新群" }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("动作结果群")).toBeTruthy();
+
+      await act(async () => { resolvePoll?.(staleView); await Promise.resolve(); });
+      expect(screen.getByText("动作结果群")).toBeTruthy();
+      expect(screen.queryByText("旧轮询群")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

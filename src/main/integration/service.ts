@@ -146,11 +146,19 @@ export class IntegrationService {
       };
       if (!preferencesEqual(current, next)) {
         const wasRunning = this.runtime !== undefined;
+        const identityChanged = current.appId !== next.appId ||
+          current.encryptedAppSecret !== next.encryptedAppSecret;
+        const previousDiscoveries = identityChanged ? new Map(this.discoveredChats) : undefined;
+        if (identityChanged) this.discoveredChats.clear();
         try {
           await this.dependencies.integrationStore.writePreferences(next);
           await this.stopInternal();
           await this.startInternal(next);
         } catch (error: unknown) {
+          if (previousDiscoveries) {
+            this.discoveredChats.clear();
+            for (const [chatId, chat] of previousDiscoveries) this.discoveredChats.set(chatId, chat);
+          }
           try { await this.dependencies.integrationStore.writePreferences(current); } catch {}
           await this.stopInternal();
           if (wasRunning) {

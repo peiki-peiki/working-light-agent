@@ -8,6 +8,8 @@ export function settingsWindowOptions(preloadPath: string): Electron.BrowserWind
   return {
     width: SETTINGS_WINDOW_WIDTH,
     height: SETTINGS_WINDOW_HEIGHT,
+    minWidth: 640,
+    minHeight: 480,
     show: false,
     frame: true,
     resizable: true,

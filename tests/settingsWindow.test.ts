@@ -12,6 +12,8 @@ describe("settings window", () => {
       frame: true,
       width: 760,
       height: 560,
+      minWidth: 640,
+      minHeight: 480,
       resizable: true,
       webPreferences: {
         preload: "/tmp/preload.js",

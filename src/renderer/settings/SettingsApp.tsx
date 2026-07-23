@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderKanban, Link2, Terminal } from "lucide-react";
 import type { IntegrationPreferencesInput, IntegrationView } from "../../shared/integration";
 import { CodexSettings } from "./CodexSettings";
@@ -23,6 +23,7 @@ const TABS: Array<{ id: TabId; label: string; icon: typeof Link2 }> = [
   { id: "groups", label: "群与项目", icon: FolderKanban },
   { id: "codex", label: "Codex 设置", icon: Terminal }
 ];
+const INTEGRATION_POLL_INTERVAL_MS = 2_000;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -32,25 +33,53 @@ export function SettingsApp() {
   const [activeTab, setActiveTab] = useState<TabId>("feishu");
   const [view, setView] = useState<IntegrationView>();
   const [loadError, setLoadError] = useState("");
+  const viewRevision = useRef(0);
   const api = window.agentLight;
+
+  const applyView = useCallback((next: IntegrationView) => {
+    viewRevision.current += 1;
+    setView(next);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
+    let inFlight = false;
+    let loaded = false;
     if (!api?.getIntegrationView) {
       setLoadError("设置服务不可用");
       return () => { mounted = false; };
     }
-    api.getIntegrationView().then(
-      (next) => { if (mounted) setView(next); },
-      (error: unknown) => { if (mounted) setLoadError(messageOf(error)); }
-    );
-    return () => { mounted = false; };
+
+    const refresh = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      const revision = viewRevision.current;
+      try {
+        const next = await api.getIntegrationView();
+        if (mounted && revision === viewRevision.current) {
+          setView(next);
+          setLoadError("");
+        }
+        loaded = true;
+      } catch (error: unknown) {
+        if (mounted && !loaded) setLoadError(messageOf(error));
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, INTEGRATION_POLL_INTERVAL_MS);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
   }, [api]);
 
   async function savePreferences(input: IntegrationPreferencesInput): Promise<IntegrationView> {
     if (!api) throw new Error("设置服务不可用");
     const next = await api.saveIntegrationPreferences(input);
-    setView(next);
+    applyView(next);
     return next;
   }
 
@@ -91,10 +120,10 @@ export function SettingsApp() {
           <FeishuSettings view={view} api={api} onSave={savePreferences} />
         )}
         {activeTab === "groups" && (
-          <GroupBindings view={view} api={api} onSave={savePreferences} onViewChange={setView} />
+          <GroupBindings view={view} api={api} onSave={savePreferences} onViewChange={applyView} />
         )}
         {activeTab === "codex" && (
-          <CodexSettings view={view} api={api} onSave={savePreferences} onViewChange={setView} />
+          <CodexSettings view={view} api={api} onSave={savePreferences} onViewChange={applyView} />
         )}
       </main>
     </div>
