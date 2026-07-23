@@ -11,7 +11,7 @@ import type {
   StartTurnOptions
 } from "../codex/types";
 import type { FeishuCard, FeishuCardAction, FeishuInboundMessage } from "../feishu/types";
-import type { ChatBindings } from "../../shared/integration";
+import type { ChatBinding, ChatBindings } from "../../shared/integration";
 import type { AgentState } from "../../shared/state";
 
 export interface CodexSessionPort {
@@ -35,10 +35,16 @@ export interface SessionStorePort {
   readBindings(): Promise<ChatBindings>;
   setThreadId(chatId: string, threadId?: string): Promise<void>;
   markMessageSeen(messageId: string, ttlMs: number): Promise<boolean>;
+  saveBinding?(binding: ChatBinding): Promise<void>;
+}
+
+export interface ManagedStateOwnership {
+  owner: "feishu";
+  generation: number;
 }
 
 export interface ManagedStateSink {
-  setCodexState(state: AgentState, message: string): Promise<void>;
+  setCodexState(state: AgentState, message: string, ownership: ManagedStateOwnership): Promise<boolean | void>;
 }
 
 export interface InteractionRecord {
@@ -53,6 +59,7 @@ export interface InteractionRecord {
   availableDecisions?: ApprovalDecision[];
   questions?: ManagedQuestion[];
   answers?: QuestionAnswers;
+  waitingOtherQuestionId?: string;
   messageId?: string;
 }
 
