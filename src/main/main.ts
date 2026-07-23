@@ -12,7 +12,8 @@ import type {
   FeishuCredentialInput,
   IntegrationPreferencesInput
 } from "../shared/integration";
-import { createOrShowSettingsWindow } from "./settingsWindow";
+import { createOrShowSettingsWindow, getSettingsWindow } from "./settingsWindow";
+import { withTrustedSender } from "./ipcSecurity";
 
 function log(message: string): void {
   console.log(`[agent-light:main] ${message}`);
@@ -108,6 +109,15 @@ function requireIntegrationService(): IntegrationService {
   return integrationService;
 }
 
+function trustedHandler<TArgs extends unknown[], TResult>(
+  handler: Parameters<typeof withTrustedSender<TArgs, TResult>>[1]
+): ReturnType<typeof withTrustedSender<TArgs, TResult>> {
+  return withTrustedSender(
+    () => [mainWindow, getSettingsWindow()].filter((window): window is BrowserWindow => Boolean(window)),
+    handler
+  );
+}
+
 function broadcastState(state: Awaited<ReturnType<typeof store.readState>>): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("agent-light:state-changed", state);
@@ -182,54 +192,54 @@ function showAgentMenu(agent: AgentId): void {
 }
 
 function registerIpc(): void {
-  ipcMain.handle("agent-light:get-state", () => store.readState());
-  ipcMain.handle("agent-light:get-preferences", () => store.readPreferences());
-  ipcMain.handle("agent-light:get-detections", () => detectAgents());
-  ipcMain.handle("agent-light:set-muted", async (_event, muted: boolean) => {
+  ipcMain.handle("agent-light:get-state", trustedHandler((_event) => store.readState()));
+  ipcMain.handle("agent-light:get-preferences", trustedHandler((_event) => store.readPreferences()));
+  ipcMain.handle("agent-light:get-detections", trustedHandler((_event) => detectAgents()));
+  ipcMain.handle("agent-light:set-muted", trustedHandler(async (_event, muted: boolean) => {
     const next = await store.setMuted(Boolean(muted));
     return next;
-  });
-  ipcMain.handle("agent-light:set-agent-state", async (_event, agent: AgentId, state: AgentState, message?: string) => {
+  }));
+  ipcMain.handle("agent-light:set-agent-state", trustedHandler(async (_event, agent: AgentId, state: AgentState, message?: string) => {
     assertAgentId(agent);
     assertAgentState(state);
     const next = await store.updateAgentState(agent, state, message ?? "ui");
     broadcastState(next);
     return next;
-  });
-  ipcMain.handle("agent-light:show-agent-menu", (_event, agent: AgentId) => showAgentMenu(agent));
-  ipcMain.handle("agent-light:close-window", () => mainWindow?.close());
-  ipcMain.handle("agent-light:hide-window", () => mainWindow?.hide());
-  ipcMain.handle("agent-light:get-integration-view", () => requireIntegrationService().getStatus());
-  ipcMain.handle("agent-light:save-integration-preferences", (_event, input: unknown) =>
+  }));
+  ipcMain.handle("agent-light:show-agent-menu", trustedHandler((_event, agent: AgentId) => showAgentMenu(agent)));
+  ipcMain.handle("agent-light:close-window", trustedHandler((_event) => mainWindow?.close()));
+  ipcMain.handle("agent-light:hide-window", trustedHandler((_event) => mainWindow?.hide()));
+  ipcMain.handle("agent-light:get-integration-view", trustedHandler((_event) => requireIntegrationService().getStatus()));
+  ipcMain.handle("agent-light:save-integration-preferences", trustedHandler((_event, input: unknown) =>
     requireIntegrationService().applyPreferences(validatePreferencesInput(input))
-  );
-  ipcMain.handle("agent-light:test-feishu-connection", (_event, input: unknown) =>
+  ));
+  ipcMain.handle("agent-light:test-feishu-connection", trustedHandler((_event, input: unknown) =>
     requireIntegrationService().testFeishu(validateFeishuCredentials(input))
-  );
-  ipcMain.handle("agent-light:choose-directory", async () => {
+  ));
+  ipcMain.handle("agent-light:choose-directory", trustedHandler(async (_event) => {
     const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0] ?? null;
-  });
-  ipcMain.handle("agent-light:bind-chat", async (_event, input: unknown) => {
+  }));
+  ipcMain.handle("agent-light:bind-chat", trustedHandler(async (_event, input: unknown) => {
     const binding = validateChatInput(input);
     await requireIntegrationService().bindChat(binding);
     return requireIntegrationService().getStatus();
-  });
-  ipcMain.handle("agent-light:remove-binding", async (_event, chatId: unknown) => {
+  }));
+  ipcMain.handle("agent-light:remove-binding", trustedHandler(async (_event, chatId: unknown) => {
     await requireIntegrationService().removeBinding(validateChatId(chatId));
     return requireIntegrationService().getStatus();
-  });
-  ipcMain.handle("agent-light:clear-chat-session", async (_event, chatId: unknown) => {
+  }));
+  ipcMain.handle("agent-light:clear-chat-session", trustedHandler(async (_event, chatId: unknown) => {
     await requireIntegrationService().clearChatSession(validateChatId(chatId));
     return requireIntegrationService().getStatus();
-  });
-  ipcMain.handle("agent-light:restart-codex-app-server", async () => {
+  }));
+  ipcMain.handle("agent-light:restart-codex-app-server", trustedHandler(async (_event) => {
     await requireIntegrationService().restart();
     return requireIntegrationService().getStatus();
-  });
-  ipcMain.handle("agent-light:open-settings", () => {
+  }));
+  ipcMain.handle("agent-light:open-settings", trustedHandler((_event) => {
     createOrShowSettingsWindow();
-  });
+  }));
 }
 
 app.whenReady().then(async () => {
