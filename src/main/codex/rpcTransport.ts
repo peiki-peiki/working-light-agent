@@ -8,6 +8,11 @@ interface PendingRequest {
   timeout: NodeJS.Timeout;
 }
 
+interface QueuedFrame {
+  frame: string;
+  requestId?: RpcId;
+}
+
 interface TransportOptions {
   debug?: (message: string) => void;
 }
@@ -36,7 +41,7 @@ export class JsonRpcTransport {
   private nextId = 1;
   private buffer = "";
   private blocked = false;
-  private readonly queuedFrames: string[] = [];
+  private readonly queuedFrames: QueuedFrame[] = [];
   private closedError: Error | undefined;
 
   constructor(
@@ -63,12 +68,13 @@ export class JsonRpcTransport {
     const promise = new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pending.delete(id);
+        this.removeQueuedRequest(id);
         reject(new Error(`JSON-RPC request ${id} (${method}) timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timeout });
     });
 
-    if (!this.write({ id, method, ...(params === undefined ? {} : { params }) })) {
+    if (!this.write({ id, method, ...(params === undefined ? {} : { params }) }, id)) {
       return promise;
     }
     return promise;
@@ -166,8 +172,8 @@ export class JsonRpcTransport {
   private readonly handleDrain = (): void => {
     this.blocked = false;
     while (!this.closedError && !this.blocked && this.queuedFrames.length > 0) {
-      const frame = this.queuedFrames.shift();
-      if (frame !== undefined) this.writeFrame(frame);
+      const queued = this.queuedFrames.shift();
+      if (queued !== undefined) this.writeFrame(queued.frame);
     }
   };
 
@@ -228,7 +234,7 @@ export class JsonRpcTransport {
     }
   }
 
-  private write(message: Record<string, unknown>): boolean {
+  private write(message: Record<string, unknown>, requestId?: RpcId): boolean {
     if (this.closedError) return false;
     try {
       const frame = `${JSON.stringify(message)}\n`;
@@ -237,7 +243,7 @@ export class JsonRpcTransport {
           this.finishClose(new Error("JSON-RPC output queue limit exceeded"));
           return false;
         }
-        this.queuedFrames.push(frame);
+        this.queuedFrames.push({ frame, requestId });
         return true;
       }
       return this.writeFrame(frame);
@@ -266,6 +272,11 @@ export class JsonRpcTransport {
 
   private reportProtocolError(error: Error): void {
     for (const listener of this.protocolErrorListeners) listener(error);
+  }
+
+  private removeQueuedRequest(id: RpcId): void {
+    const index = this.queuedFrames.findIndex((queued) => queued.requestId === id);
+    if (index >= 0) this.queuedFrames.splice(index, 1);
   }
 
   private installLateErrorGuard(stream: Readable | Writable): void {

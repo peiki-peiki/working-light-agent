@@ -291,6 +291,25 @@ describe("JsonRpcTransport", () => {
     await twoAssertion;
   });
 
+  it("does not send a queued request after it times out under backpressure", async () => {
+    vi.useFakeTimers();
+    const input = new PassThrough();
+    const output = new ControlledWritable();
+    const transport = new JsonRpcTransport(input, output, { debug: () => undefined });
+    const blocking = transport.request("blocking", undefined, 1_000);
+    const timedOut = transport.request("side-effect", undefined, 10);
+    const timeoutAssertion = expect(timedOut).rejects.toThrow("timed out after 10ms");
+
+    await vi.advanceTimersByTimeAsync(10);
+    await timeoutAssertion;
+    output.release();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(output.chunks).toEqual(['{"id":1,"method":"blocking"}\n']);
+    transport.close();
+    await expect(blocking).rejects.toThrow("transport closed");
+  });
+
   it("processes a final response without a newline before input end", async () => {
     const { input, transport } = createHarness();
     const response = transport.request<string>("tail");
