@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Settings, Volume2, VolumeX, X } from "lucide-react";
 import type { AgentDetection } from "../shared/detector";
 import { AgentId, AgentState, AppState, Preferences, createDefaultState, DEFAULT_PREFERENCES } from "../shared/state";
@@ -102,6 +102,8 @@ export default function App(): JSX.Element {
   const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [detections, setDetections] = useState<AgentDetection[]>([]);
   const [settingsNeedAttention, setSettingsNeedAttention] = useState(true);
+  const integrationRevision = useRef(0);
+  const api = window.agentLight;
 
   useEffect(() => {
     let mounted = true;
@@ -121,18 +123,26 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     let mounted = true;
+    let inFlight = false;
+    const revision = ++integrationRevision.current;
 
     async function pollIntegration(): Promise<void> {
+      if (inFlight) {
+        return;
+      }
+      inFlight = true;
       try {
-        const view = await window.agentLight?.getIntegrationView?.();
-        if (mounted && view) {
+        const view = await api?.getIntegrationView?.();
+        if (mounted && revision === integrationRevision.current && view) {
           const configured = Boolean(view.preferences.appId && view.preferences.hasAppSecret);
           setSettingsNeedAttention(!configured || view.status.connection === "error");
         }
       } catch {
-        if (mounted) {
+        if (mounted && revision === integrationRevision.current) {
           setSettingsNeedAttention(true);
         }
+      } finally {
+        inFlight = false;
       }
     }
 
@@ -140,9 +150,10 @@ export default function App(): JSX.Element {
     const timer = window.setInterval(() => void pollIntegration(), 5_000);
     return () => {
       mounted = false;
+      integrationRevision.current += 1;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [api]);
 
   const activeDetections = useMemo<AgentDetection[]>(() => selectVisibleDetections(detections), [detections]);
 

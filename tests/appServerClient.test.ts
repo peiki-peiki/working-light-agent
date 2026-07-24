@@ -73,12 +73,12 @@ describe("CodexAppServerClient", () => {
     const h = harness();
     await start(h);
     const started = h.client.startThread({ cwd: "/repo", model: "gpt-5" });
-    expect(h.outbound[2]).toEqual({ id: 2, method: "thread/start", params: { cwd: "/repo", model: "gpt-5", sandbox: "workspace-write" } });
+    expect(h.outbound[2]).toEqual({ id: 2, method: "thread/start", params: { cwd: "/repo", model: "gpt-5", sandbox: "workspace-write", approvalPolicy: "on-request" } });
     h.reply(2, { thread: { id: "thread-1" } });
     await expect(started).resolves.toBe("thread-1");
 
     const resumed = h.client.resumeThread({ threadId: "thread-1", cwd: "/repo" });
-    expect(h.outbound[3]).toEqual({ id: 3, method: "thread/resume", params: { threadId: "thread-1", cwd: "/repo", sandbox: "workspace-write" } });
+    expect(h.outbound[3]).toEqual({ id: 3, method: "thread/resume", params: { threadId: "thread-1", cwd: "/repo", sandbox: "workspace-write", approvalPolicy: "on-request" } });
     h.reply(3, { thread: { id: "thread-1" } });
     await expect(resumed).resolves.toBe("thread-1");
     const stopping = h.client.stop(); h.child.emit("exit", 0, null); await stopping;

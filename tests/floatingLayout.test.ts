@@ -80,9 +80,13 @@ describe("floating window layout", () => {
 
   it("keeps responsive prototype widths aligned with the real window", () => {
     const source = readFileSync(new URL("../prototype-transparent-widget.html", import.meta.url), "utf8");
+    const controls = cssRule(source, ".controls");
 
     expect(source.match(/\.agent-widget\.single\s*\{[^}]*width:\s*228px/gs)).toHaveLength(2);
     expect(source.match(/\.agent-widget\.double\s*\{[^}]*width:\s*318px/gs)).toHaveLength(2);
-    expect(source).not.toMatch(/\b(?:202|286|292)px\b/);
+    expect(controls).toMatch(/width:\s*102px/);
+    expect(controls).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(controls).not.toMatch(/transition:[^}]*\bwidth\b/);
+    expect(source).not.toMatch(/\b(?:76|202|286|292)px\b/);
   });
 });

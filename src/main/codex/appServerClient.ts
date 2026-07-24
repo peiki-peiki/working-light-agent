@@ -115,7 +115,8 @@ export class CodexAppServerClient {
   async startThread(options: StartThreadOptions): Promise<string> {
     const generation = this.generation;
     const response = await this.requireTransport().request<unknown>("thread/start", {
-      cwd: options.cwd, ...(options.model ? { model: options.model } : {}), sandbox: "workspace-write"
+      cwd: options.cwd, ...(options.model ? { model: options.model } : {}),
+      sandbox: "workspace-write", approvalPolicy: "on-request"
     });
     this.assertGeneration(generation);
     return this.readNestedId(response, "thread", "thread/start");
@@ -125,7 +126,8 @@ export class CodexAppServerClient {
     const generation = this.generation;
     const response = await this.requireTransport().request<unknown>("thread/resume", {
       threadId: options.threadId, ...(options.cwd ? { cwd: options.cwd } : {}),
-      ...(options.model ? { model: options.model } : {}), sandbox: "workspace-write"
+      ...(options.model ? { model: options.model } : {}),
+      sandbox: "workspace-write", approvalPolicy: "on-request"
     });
     this.assertGeneration(generation);
     return this.readNestedId(response, "thread", "thread/resume");
