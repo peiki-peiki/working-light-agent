@@ -17,6 +17,7 @@ interface WorkItem {
   threadId?: string;
   turnId?: string;
   cancelRequested: boolean;
+  textBuffer: string;
 }
 
 interface BindingFingerprint {
@@ -92,7 +93,7 @@ export class SessionManager {
         await this.safeSendText(message.chatId, "该群尚未绑定工作目录，请先在设置中完成绑定。");
         return;
       }
-      const item: WorkItem = { prompt: text, senderId: message.senderId, cancelRequested: false };
+      const item: WorkItem = { prompt: text, senderId: message.senderId, cancelRequested: false, textBuffer: "" };
       if (session.active) {
         if (this.bindingChanged(session.binding, binding)) {
           await this.rebindSession(session, { ...binding, threadId: undefined }, "飞书群绑定已更新");
@@ -147,7 +148,7 @@ export class SessionManager {
       const session = this.sessions.get(target.chatId);
       if (!session?.active || session.generation !== target.generation || !this.matchesEvent(session, event)) return;
       if (event.type === "text") {
-        await this.safeSendText(target.chatId, event.text);
+        session.active.textBuffer += event.text;
         return;
       }
       if (event.type === "approval") {
@@ -402,6 +403,7 @@ export class SessionManager {
       return;
     }
     active.cancelRequested = true;
+    active.textBuffer = "";
     if (session.pendingInteraction) {
       session.pendingInteraction.resolved = true;
       await this.resolveCard(session.pendingInteraction, "已取消", "任务已由群成员取消。");
@@ -652,6 +654,8 @@ export class SessionManager {
   ): Promise<void> {
     const interaction = session.pendingInteraction;
     const generation = session.generation;
+    const text = session.active?.textBuffer ?? "";
+    if (text) await this.safeSendText(chatId, text);
     if (interaction) interaction.resolved = true;
     session.pendingInteraction = undefined;
     session.active = undefined;

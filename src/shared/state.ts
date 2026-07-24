@@ -8,9 +8,17 @@ export interface AgentStatus {
   message?: string;
 }
 
+export type StateUpdateOwner = "app" | "terminal" | "feishu";
+
+export interface StateRevision {
+  revision: number;
+  owner?: StateUpdateOwner;
+}
+
 export interface AppState {
   version: 1;
   agents: Record<AgentId, AgentStatus>;
+  stateRevision?: StateRevision;
 }
 
 export interface Preferences {
@@ -96,6 +104,12 @@ export function normalizeState(value: unknown): AppState {
     };
   }
 
+  const revision = maybe.stateRevision;
+  if (revision && Number.isSafeInteger(revision.revision) && revision.revision >= 0 &&
+      (revision.owner === "app" || revision.owner === "terminal" || revision.owner === "feishu")) {
+    next.stateRevision = { revision: revision.revision, owner: revision.owner };
+  }
+
   return next;
 }
 
@@ -128,7 +142,8 @@ export function applyStateExpiry(state: AppState, preferences: Preferences, now 
   let changed = false;
   const next: AppState = {
     version: 1,
-    agents: { ...state.agents }
+    agents: { ...state.agents },
+    ...(state.stateRevision ? { stateRevision: { ...state.stateRevision } } : {})
   };
 
   for (const agent of AGENTS) {

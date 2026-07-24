@@ -1,3 +1,6 @@
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentState } from "../src/shared/state";
 import type {
@@ -11,6 +14,8 @@ import {
   IntegrationService,
   type IntegrationServiceDependencies
 } from "../src/main/integration/service";
+import { createStore } from "../src/shared/store";
+import { createDefaultState } from "../src/shared/state";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve = (): void => undefined;
@@ -18,7 +23,10 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-function createHarness(initial: Partial<IntegrationPreferences> = {}) {
+function createHarness(
+  initial: Partial<IntegrationPreferences> = {},
+  appStoreOverride?: IntegrationServiceDependencies["appStore"]
+) {
   let preferences: IntegrationPreferences = {
     ...DEFAULT_INTEGRATION_PREFERENCES,
     ...initial,
@@ -84,7 +92,26 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
     }),
     markMessageSeen: vi.fn()
   };
-  const appStore = { updateAgentState: vi.fn(async (_agent: "codex", _state: AgentState, _message?: string) => undefined) };
+  let stateRevision = { revision: 0, owner: undefined as "app" | "terminal" | "feishu" | undefined };
+  const appStore = {
+    updateAgentState: vi.fn(async (_agent: "codex", _state: AgentState, _message?: string) => undefined),
+    getStateRevision: vi.fn(async () => ({ ...stateRevision })),
+    conditionalUpdateAgentState: vi.fn(async (
+      agent: "codex",
+      state: AgentState,
+      message: string | undefined,
+      expectedRevision: number,
+      owner: "feishu"
+    ) => {
+      if (expectedRevision !== stateRevision.revision) return undefined;
+      await appStore.updateAgentState(agent, state, message);
+      stateRevision = { revision: stateRevision.revision + 1, owner };
+      const next = createDefaultState();
+      next.agents.codex = { state, message, updatedAt: 100 };
+      next.stateRevision = { ...stateRevision };
+      return next;
+    })
+  };
   const secretStore = {
     isEncryptionAvailable: vi.fn(() => true),
     encryptString: vi.fn((value: string) => `encrypted:${value}`),
@@ -93,7 +120,7 @@ function createHarness(initial: Partial<IntegrationPreferences> = {}) {
   const validateBoundDirectory = vi.fn(async (candidate: string) => `/real${candidate}`);
   const dependencies: IntegrationServiceDependencies = {
     integrationStore,
-    appStore,
+    appStore: appStoreOverride ?? appStore,
     secretStore,
     createCodexClient: vi.fn(() => codex),
     createFeishuClient: vi.fn(() => feishu),
@@ -519,5 +546,56 @@ describe("IntegrationService", () => {
 
     expect(harness.appStore.updateAgentState).toHaveBeenCalledTimes(2);
     expect(harness.appStore.updateAgentState).toHaveBeenLastCalledWith("codex", "working", "current");
+  });
+
+  it("does not let a delayed managed write overwrite a newer terminal update in the real store", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-light-managed-race-"));
+    const paths = {
+      dataDir: tempDir,
+      stateFile: path.join(tempDir, "state.json"),
+      preferencesFile: path.join(tempDir, "preferences.json"),
+      commandFile: path.join(tempDir, "command.json"),
+      integrationPreferencesFile: path.join(tempDir, "integration-preferences.json"),
+      chatBindingsFile: path.join(tempDir, "chat-bindings.json"),
+      integrationRuntimeFile: path.join(tempDir, "integration-runtime.json")
+    };
+    const serviceStore = createStore(paths);
+    const terminalStore = createStore(paths);
+    const entered = deferred();
+    const release = deferred();
+    const delayedStore: IntegrationServiceDependencies["appStore"] = {
+      getStateRevision: () => serviceStore.getStateRevision(),
+      conditionalUpdateAgentState: async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return serviceStore.conditionalUpdateAgentState(...args);
+      }
+    };
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    }, delayedStore);
+
+    try {
+      await harness.service.start();
+      const pending = harness.stateSink?.setCodexState(
+        "done",
+        "late Feishu completion",
+        { owner: "feishu", generation: 1 }
+      );
+      await entered.promise;
+      await terminalStore.updateAgentState("codex", "error", "terminal hook", "terminal");
+      release.resolve();
+      await pending;
+
+      expect((await serviceStore.readState()).agents.codex).toMatchObject({
+        state: "error",
+        message: "terminal hook"
+      });
+    } finally {
+      release.resolve();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
   });
 });

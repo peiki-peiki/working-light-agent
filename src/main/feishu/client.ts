@@ -7,6 +7,7 @@ import type {
   FeishuInboundMessage,
   Unsubscribe
 } from "./types";
+import { splitFeishuText } from "./messages";
 
 interface FeishuApiResult {
   code?: number;
@@ -106,6 +107,7 @@ const isNonEmptyString = (value: unknown): value is string => isString(value) &&
 const isAction = (value: unknown): value is FeishuCardAction["action"] =>
   value === "approve" || value === "reject" || value === "answer";
 const FEISHU_APP_ID = /^cli_[0-9a-fA-F]{16}$/;
+const FEISHU_TEXT_CONTENT_MAX_BYTES = 30_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -218,11 +220,16 @@ export class FeishuClient {
   }
 
   async sendText(chatId: string, text: string): Promise<string> {
-    const result = await this.requireApiClient().create({
-      params: { receive_id_type: "chat_id" },
-      data: { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text }) }
-    });
-    return this.readMessageId(result, "Feishu text message");
+    const chunks = splitFeishuText(text, FEISHU_TEXT_CONTENT_MAX_BYTES);
+    let messageId = "";
+    for (const chunk of chunks.length > 0 ? chunks : [""]) {
+      const result = await this.requireApiClient().create({
+        params: { receive_id_type: "chat_id" },
+        data: { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text: chunk }) }
+      });
+      messageId = this.readMessageId(result, "Feishu text message");
+    }
+    return messageId;
   }
 
   async sendCard(chatId: string, card: FeishuCard): Promise<string> {

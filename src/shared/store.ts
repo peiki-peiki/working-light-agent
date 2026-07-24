@@ -4,6 +4,8 @@ import {
   AgentState,
   AppState,
   Preferences,
+  StateRevision,
+  StateUpdateOwner,
   applyStateExpiry,
   assertAgentId,
   assertAgentState,
@@ -17,7 +19,15 @@ import { atomicWriteJson, readJson } from "./jsonStore";
 export interface Store {
   readState(): Promise<AppState>;
   writeState(state: AppState): Promise<void>;
-  updateAgentState(agent: AgentId, state: AgentState, message?: string): Promise<AppState>;
+  updateAgentState(agent: AgentId, state: AgentState, message?: string, owner?: StateUpdateOwner): Promise<AppState>;
+  conditionalUpdateAgentState(
+    agent: AgentId,
+    state: AgentState,
+    message: string | undefined,
+    expectedRevision: number,
+    owner: StateUpdateOwner
+  ): Promise<AppState | undefined>;
+  getStateRevision(): Promise<StateRevision>;
   readPreferences(): Promise<Preferences>;
   writePreferences(preferences: Preferences): Promise<void>;
   setMuted(muted: boolean): Promise<Preferences>;
@@ -27,6 +37,33 @@ export interface Store {
 }
 
 export function createStore(paths: AppPaths = getAppPaths()): Store {
+  const stateLockFile = `${paths.stateFile}.lock`;
+
+  async function withStateLock<T>(operation: () => Promise<T>): Promise<T> {
+    await fs.mkdir(paths.dataDir, { recursive: true });
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+    for (let attempt = 0; attempt < 1_000; attempt += 1) {
+      try {
+        handle = await fs.open(stateLockFile, "wx");
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    if (!handle) throw new Error("timed out waiting for state update lock");
+    try {
+      return await operation();
+    } finally {
+      await handle.close();
+      try {
+        await fs.unlink(stateLockFile);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+
   async function readPreferences(): Promise<Preferences> {
     return readJson(paths.preferencesFile, normalizePreferences(undefined), normalizePreferences);
   }
@@ -35,31 +72,62 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
     await atomicWriteJson(paths.preferencesFile, normalizePreferences(preferences));
   }
 
+  async function readStoredState(): Promise<AppState> {
+    return readJson(paths.stateFile, createDefaultState(), normalizeState);
+  }
+
+  function revisionOf(state: AppState): StateRevision {
+    return state.stateRevision ? { ...state.stateRevision } : { revision: 0 };
+  }
+
+  function withNextRevision(state: AppState, owner: StateUpdateOwner): AppState {
+    return {
+      ...state,
+      stateRevision: { revision: revisionOf(state).revision + 1, owner }
+    };
+  }
+
   async function readState(): Promise<AppState> {
     const [rawState, preferences] = await Promise.all([
-      readJson(paths.stateFile, createDefaultState(), normalizeState),
+      readStoredState(),
       readPreferences()
     ]);
     const next = applyStateExpiry(rawState, preferences);
     if (next !== rawState) {
-      await atomicWriteJson(paths.stateFile, next);
+      return withStateLock(async () => {
+        const latest = await readStoredState();
+        const expired = applyStateExpiry(latest, await readPreferences());
+        if (expired === latest) return latest;
+        const revised = withNextRevision(expired, "app");
+        await atomicWriteJson(paths.stateFile, revised);
+        return revised;
+      });
     }
     return next;
   }
 
   async function writeState(state: AppState): Promise<void> {
-    await atomicWriteJson(paths.stateFile, normalizeState(state));
+    await withStateLock(async () => {
+      const current = await readStoredState();
+      const next = normalizeState(state);
+      next.stateRevision = { revision: revisionOf(current).revision + 1, owner: "app" };
+      await atomicWriteJson(paths.stateFile, next);
+    });
   }
 
-  return {
-    readState,
-    writeState,
-    async updateAgentState(agent, state, message) {
-      assertAgentId(agent);
-      assertAgentState(state);
-
-      const current = await readState();
-      const next: AppState = {
+  async function updateAgentStateLocked(
+    agent: AgentId,
+    state: AgentState,
+    message: string | undefined,
+    owner: StateUpdateOwner,
+    expectedRevision?: number
+  ): Promise<AppState | undefined> {
+    assertAgentId(agent);
+    assertAgentState(state);
+    return withStateLock(async () => {
+      const current = applyStateExpiry(await readStoredState(), await readPreferences());
+      if (expectedRevision !== undefined && revisionOf(current).revision !== expectedRevision) return undefined;
+      const next = withNextRevision({
         version: 1,
         agents: {
           ...current.agents,
@@ -68,10 +136,25 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
             updatedAt: Date.now(),
             message
           }
-        }
-      };
-      await writeState(next);
+        },
+        ...(current.stateRevision ? { stateRevision: current.stateRevision } : {})
+      }, owner);
+      await atomicWriteJson(paths.stateFile, next);
       return next;
+    });
+  }
+
+  return {
+    readState,
+    writeState,
+    async updateAgentState(agent, state, message, owner = "app") {
+      return (await updateAgentStateLocked(agent, state, message, owner)) as AppState;
+    },
+    conditionalUpdateAgentState(agent, state, message, expectedRevision, owner) {
+      return updateAgentStateLocked(agent, state, message, owner, expectedRevision);
+    },
+    async getStateRevision() {
+      return revisionOf(await readState());
     },
     readPreferences,
     writePreferences,

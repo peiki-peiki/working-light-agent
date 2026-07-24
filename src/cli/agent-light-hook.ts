@@ -27,7 +27,7 @@ async function main(): Promise<void> {
   const decision = decideHookState(agentArg as AgentId, input, hookName, {
     previousState: currentState.agents[agentArg].state
   });
-  await store.updateAgentState(decision.agent, decision.state, decision.message);
+  await store.updateAgentState(decision.agent, decision.state, decision.message, "terminal");
   console.error(`${decision.agent} -> ${decision.state} (${decision.message})`);
   if (decision.agent === "codex") {
     console.log("{}");

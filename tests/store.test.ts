@@ -48,6 +48,44 @@ describe("store", () => {
     expect(state.agents.codex.message).toBe("PreToolUse");
   });
 
+  it("rejects a stale conditional write after a terminal owner advances the global revision", async () => {
+    const managedStore = createStore(pathsFor(tempDir));
+    const terminalStore = createStore(pathsFor(tempDir));
+    const arbiter = managedStore as unknown as {
+      getStateRevision(): Promise<{ revision: number; owner?: string }>;
+      conditionalUpdateAgentState(
+        agent: "codex",
+        state: "done",
+        message: string,
+        expectedRevision: number,
+        owner: "feishu"
+      ): Promise<unknown>;
+    };
+
+    expect(typeof arbiter.getStateRevision).toBe("function");
+    expect(typeof arbiter.conditionalUpdateAgentState).toBe("function");
+    const baseline = await arbiter.getStateRevision();
+    await (terminalStore.updateAgentState as unknown as (
+      agent: "codex",
+      state: "error",
+      message: string,
+      owner: "terminal"
+    ) => Promise<unknown>)("codex", "error", "terminal hook", "terminal");
+
+    await expect(arbiter.conditionalUpdateAgentState(
+      "codex",
+      "done",
+      "late Feishu completion",
+      baseline.revision,
+      "feishu"
+    )).resolves.toBeUndefined();
+    expect((await managedStore.readState()).agents.codex).toMatchObject({
+      state: "error",
+      message: "terminal hook"
+    });
+    expect(await arbiter.getStateRevision()).toEqual({ revision: 1, owner: "terminal" });
+  });
+
   it("persists mute and quit command", async () => {
     const store = createStore(pathsFor(tempDir));
     await store.setMuted(true);

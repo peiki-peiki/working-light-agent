@@ -374,6 +374,22 @@ describe("FeishuClient", () => {
     });
   });
 
+  it("splits oversized text into ordered platform-safe API calls", async () => {
+    const harness = createHarness();
+    const client = new FeishuClient(harness.dependencies);
+    await client.start(credentials);
+    harness.webSockets[0].callbacks.onReady();
+    const text = Array.from({ length: 20_000 }, (_, index) => `${index % 10}好`).join("");
+
+    await client.sendText("oc_chat", text);
+
+    const payloads = harness.apiClients[0].create.mock.calls.map(([payload]) => payload);
+    expect(payloads.length).toBeGreaterThan(1);
+    const chunks = payloads.map(({ data }) => JSON.parse(data.content).text as string);
+    expect(chunks.join("")).toBe(text);
+    expect(payloads.every(({ data }) => Buffer.byteLength(data.content, "utf8") <= 30_000)).toBe(true);
+  });
+
   it("tests credentials with an isolated REST client", async () => {
     const harness = createHarness();
     const client = new FeishuClient(harness.dependencies);

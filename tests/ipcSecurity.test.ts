@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { assertTrustedSender, withTrustedSender } from "../src/main/ipcSecurity";
 
@@ -61,6 +62,48 @@ describe("IPC sender security", () => {
 
     expect(handler(eventFor(settingsSender, "http://localhost:5173/settings.html"))).toBe("ok");
     expect(() => handler(eventFor(mainSender, "http://localhost:5173/")))
+      .toThrowError("untrusted IPC sender");
+  });
+
+  it("allows the floating renderer to read integration status but keeps integration mutations settings-only", () => {
+    const source = readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8");
+
+    expect(source).toMatch(
+      /ipcMain\.handle\("agent-light:get-integration-view", trustedHandler\(/
+    );
+    for (const channel of [
+      "save-integration-preferences",
+      "test-feishu-connection",
+      "choose-directory",
+      "bind-chat",
+      "remove-binding",
+      "clear-chat-session",
+      "restart-codex-app-server"
+    ]) {
+      expect(source).toMatch(new RegExp(
+        `ipcMain\\.handle\\("agent-light:${channel}", settingsTrustedHandler\\(`
+      ));
+    }
+
+    const mainSender = {};
+    const settingsSender = {};
+    const mainWindow = windowFor(mainSender);
+    const settingsWindow = windowFor(settingsSender);
+    const readHandler = withTrustedSender(
+      () => [mainWindow, settingsWindow],
+      () => "view",
+      () => "http://localhost:5173"
+    );
+    const saveHandler = withTrustedSender(
+      () => [settingsWindow],
+      () => "saved",
+      () => "http://localhost:5173"
+    );
+
+    expect(readHandler(eventFor(mainSender, "http://localhost:5173/"))).toBe("view");
+    expect(() => saveHandler(eventFor(mainSender, "http://localhost:5173/")))
+      .toThrowError("untrusted IPC sender");
+    expect(() => readHandler(eventFor({}, "http://localhost:5173/")))
       .toThrowError("untrusted IPC sender");
   });
 });

@@ -229,7 +229,7 @@ function registerIpc(): void {
   ipcMain.handle("agent-light:show-agent-menu", trustedHandler((_event, agent: AgentId) => showAgentMenu(agent)));
   ipcMain.handle("agent-light:close-window", trustedHandler((_event) => mainWindow?.close()));
   ipcMain.handle("agent-light:hide-window", trustedHandler((_event) => mainWindow?.hide()));
-  ipcMain.handle("agent-light:get-integration-view", settingsTrustedHandler((_event) => requireIntegrationService().getStatus()));
+  ipcMain.handle("agent-light:get-integration-view", trustedHandler((_event) => requireIntegrationService().getStatus()));
   ipcMain.handle("agent-light:save-integration-preferences", settingsTrustedHandler((_event, input: unknown) =>
     requireIntegrationService().applyPreferences(validatePreferencesInput(input))
   ));

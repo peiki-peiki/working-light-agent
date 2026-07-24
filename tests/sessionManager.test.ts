@@ -202,6 +202,7 @@ describe("SessionManager", () => {
       type: "approval", requestId: "approval-old", threadId: "thread-old", turnId: "turn-thread-old",
       summary: "old approval", kind: "command", availableDecisions: ["accept", "decline"]
     });
+    await harness.emit({ type: "text", threadId: "thread-old", turnId: "turn-thread-old", text: "stale text" });
 
     await harness.manager.handleMessage(harness.message("chat-a", "/new", "m3"));
 
@@ -216,6 +217,7 @@ describe("SessionManager", () => {
 
     await harness.emit({ type: "completed", threadId: "thread-old", turnId: "turn-thread-old" });
     expect(harness.stateSink.setCodexState).toHaveBeenCalledTimes(stateCallsAfterReset);
+    expect(harness.messenger.sendText).not.toHaveBeenCalledWith("chat-a", "stale text");
     await harness.manager.handleMessage(harness.message("chat-a", "after-reset", "m4"));
 
     expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual([
@@ -553,11 +555,13 @@ describe("SessionManager", () => {
     const harness = createHarness([binding("chat-a")]);
     await harness.manager.handleMessage(harness.message("chat-a", "first", "m1"));
     await harness.manager.handleMessage(harness.message("chat-a", "second", "m2"));
+    await harness.emit({ type: "text", threadId: "thread-new", turnId: "turn-thread-new", text: "cancelled text" });
     await harness.manager.handleMessage(harness.message("chat-a", "/cancel", "m3"));
 
     await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
 
     expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual(["first"]);
+    expect(harness.messenger.sendText).not.toHaveBeenCalledWith("chat-a", "cancelled text");
   });
 
   it("serializes a terminal event racing with the next message", async () => {
@@ -618,13 +622,27 @@ describe("SessionManager", () => {
     expect(harness.store.markMessageSeen).toHaveBeenCalledTimes(2);
   });
 
-  it("streams text and leaves the terminal done state without overwriting it with idle", async () => {
+  it("buffers text deltas and flushes one aggregate message before completion", async () => {
     const harness = createHarness([binding("chat-a")]);
     await harness.manager.handleMessage(harness.message("chat-a", "work", "m1"));
-    await harness.emit({ type: "text", threadId: "thread-new", turnId: "turn-thread-new", text: "hello" });
+    for (let index = 0; index < 100; index += 1) {
+      await harness.emit({
+        type: "text",
+        threadId: "thread-new",
+        turnId: "turn-thread-new",
+        text: String(index % 10)
+      });
+    }
+
+    expect(harness.messenger.sendText).not.toHaveBeenCalled();
     await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
 
-    expect(harness.messenger.sendText).toHaveBeenCalledWith("chat-a", "hello");
+    expect(harness.messenger.sendText).toHaveBeenNthCalledWith(
+      1,
+      "chat-a",
+      Array.from({ length: 100 }, (_, index) => String(index % 10)).join("")
+    );
+    expect(harness.messenger.sendText).toHaveBeenNthCalledWith(2, "chat-a", "Codex 任务已完成。");
     expect(vi.mocked(harness.stateSink.setCodexState).mock.calls.map(([state]) => state)).toEqual([
       "working", "done"
     ]);
