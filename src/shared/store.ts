@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import {
   AgentId,
   AgentState,
+  AGENTS,
   AppState,
   Preferences,
   StateRevision,
@@ -27,7 +28,7 @@ export interface Store {
     expectedRevision: number,
     owner: StateUpdateOwner
   ): Promise<AppState | undefined>;
-  getStateRevision(): Promise<StateRevision>;
+  getStateRevision(agent: AgentId): Promise<StateRevision>;
   readPreferences(): Promise<Preferences>;
   writePreferences(preferences: Preferences): Promise<void>;
   setMuted(muted: boolean): Promise<Preferences>;
@@ -38,6 +39,7 @@ export interface Store {
 
 export function createStore(paths: AppPaths = getAppPaths()): Store {
   const stateLockFile = `${paths.stateFile}.lock`;
+  const staleStateLockMs = 30_000;
 
   async function withStateLock<T>(operation: () => Promise<T>): Promise<T> {
     await fs.mkdir(paths.dataDir, { recursive: true });
@@ -48,6 +50,15 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        try {
+          const stat = await fs.stat(stateLockFile);
+          if (Date.now() - stat.mtimeMs >= staleStateLockMs) {
+            await fs.unlink(stateLockFile);
+            continue;
+          }
+        } catch (statError) {
+          if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
+        }
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
     }
@@ -76,14 +87,18 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
     return readJson(paths.stateFile, createDefaultState(), normalizeState);
   }
 
-  function revisionOf(state: AppState): StateRevision {
-    return state.stateRevision ? { ...state.stateRevision } : { revision: 0 };
+  function revisionOf(state: AppState, agent: AgentId): StateRevision {
+    const revision = state.stateRevision?.[agent];
+    return revision ? { ...revision } : { revision: 0 };
   }
 
-  function withNextRevision(state: AppState, owner: StateUpdateOwner): AppState {
+  function withNextRevision(state: AppState, agent: AgentId, owner: StateUpdateOwner): AppState {
     return {
       ...state,
-      stateRevision: { revision: revisionOf(state).revision + 1, owner }
+      stateRevision: {
+        ...state.stateRevision,
+        [agent]: { revision: revisionOf(state, agent).revision + 1, owner }
+      }
     };
   }
 
@@ -98,7 +113,10 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
         const latest = await readStoredState();
         const expired = applyStateExpiry(latest, await readPreferences());
         if (expired === latest) return latest;
-        const revised = withNextRevision(expired, "app");
+        let revised = expired;
+        for (const agent of AGENTS) {
+          if (expired.agents[agent] !== latest.agents[agent]) revised = withNextRevision(revised, agent, "app");
+        }
         await atomicWriteJson(paths.stateFile, revised);
         return revised;
       });
@@ -109,8 +127,9 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
   async function writeState(state: AppState): Promise<void> {
     await withStateLock(async () => {
       const current = await readStoredState();
-      const next = normalizeState(state);
-      next.stateRevision = { revision: revisionOf(current).revision + 1, owner: "app" };
+      let next = normalizeState(state);
+      next.stateRevision = { ...current.stateRevision };
+      for (const agent of AGENTS) next = withNextRevision(next, agent, "app");
       await atomicWriteJson(paths.stateFile, next);
     });
   }
@@ -125,8 +144,8 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
     assertAgentId(agent);
     assertAgentState(state);
     return withStateLock(async () => {
-      const current = applyStateExpiry(await readStoredState(), await readPreferences());
-      if (expectedRevision !== undefined && revisionOf(current).revision !== expectedRevision) return undefined;
+      const current = await readStoredState();
+      if (expectedRevision !== undefined && revisionOf(current, agent).revision !== expectedRevision) return undefined;
       const next = withNextRevision({
         version: 1,
         agents: {
@@ -138,7 +157,7 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
           }
         },
         ...(current.stateRevision ? { stateRevision: current.stateRevision } : {})
-      }, owner);
+      }, agent, owner);
       await atomicWriteJson(paths.stateFile, next);
       return next;
     });
@@ -153,8 +172,9 @@ export function createStore(paths: AppPaths = getAppPaths()): Store {
     conditionalUpdateAgentState(agent, state, message, expectedRevision, owner) {
       return updateAgentStateLocked(agent, state, message, owner, expectedRevision);
     },
-    async getStateRevision() {
-      return revisionOf(await readState());
+    async getStateRevision(agent) {
+      assertAgentId(agent);
+      return revisionOf(await readState(), agent);
     },
     readPreferences,
     writePreferences,

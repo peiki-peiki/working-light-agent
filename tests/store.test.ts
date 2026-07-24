@@ -52,7 +52,7 @@ describe("store", () => {
     const managedStore = createStore(pathsFor(tempDir));
     const terminalStore = createStore(pathsFor(tempDir));
     const arbiter = managedStore as unknown as {
-      getStateRevision(): Promise<{ revision: number; owner?: string }>;
+      getStateRevision(agent: "codex" | "claude"): Promise<{ revision: number; owner?: string }>;
       conditionalUpdateAgentState(
         agent: "codex",
         state: "done",
@@ -64,7 +64,7 @@ describe("store", () => {
 
     expect(typeof arbiter.getStateRevision).toBe("function");
     expect(typeof arbiter.conditionalUpdateAgentState).toBe("function");
-    const baseline = await arbiter.getStateRevision();
+    const baseline = await arbiter.getStateRevision("codex");
     await (terminalStore.updateAgentState as unknown as (
       agent: "codex",
       state: "error",
@@ -83,7 +83,41 @@ describe("store", () => {
       state: "error",
       message: "terminal hook"
     });
-    expect(await arbiter.getStateRevision()).toEqual({ revision: 1, owner: "terminal" });
+    expect(await arbiter.getStateRevision("codex")).toEqual({ revision: 1, owner: "terminal" });
+  });
+
+  it("does not invalidate a Codex conditional write when only Claude advances", async () => {
+    const managedStore = createStore(pathsFor(tempDir));
+    const terminalStore = createStore(pathsFor(tempDir));
+    const baseline = await managedStore.getStateRevision("codex");
+
+    await terminalStore.updateAgentState("claude", "working", "Claude hook", "terminal");
+    const applied = await managedStore.conditionalUpdateAgentState(
+      "codex", "done", "Feishu completion", baseline.revision, "feishu"
+    );
+
+    expect(applied?.agents.codex.state).toBe("done");
+    expect(await managedStore.getStateRevision("claude")).toEqual({ revision: 1, owner: "terminal" });
+    expect(await managedStore.getStateRevision("codex")).toEqual({ revision: 1, owner: "feishu" });
+  });
+
+  it("recovers an abandoned state lock", async () => {
+    const store = createStore(pathsFor(tempDir));
+    const lockFile = `${pathsFor(tempDir).stateFile}.lock`;
+    await fs.writeFile(lockFile, "abandoned", "utf8");
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(lockFile, old, old);
+    const update = store.updateAgentState("codex", "working", "recovered");
+    const outcome = await Promise.race([
+      update.then(() => "updated" as const),
+      new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 100))
+    ]);
+    if (outcome === "blocked") {
+      await fs.unlink(lockFile);
+      await update;
+    }
+
+    expect(outcome).toBe("updated");
   });
 
   it("persists mute and quit command", async () => {

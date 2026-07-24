@@ -18,7 +18,7 @@ export interface StateRevision {
 export interface AppState {
   version: 1;
   agents: Record<AgentId, AgentStatus>;
-  stateRevision?: StateRevision;
+  stateRevision?: Partial<Record<AgentId, StateRevision>>;
 }
 
 export interface Preferences {
@@ -104,10 +104,12 @@ export function normalizeState(value: unknown): AppState {
     };
   }
 
-  const revision = maybe.stateRevision;
-  if (revision && Number.isSafeInteger(revision.revision) && revision.revision >= 0 &&
-      (revision.owner === "app" || revision.owner === "terminal" || revision.owner === "feishu")) {
-    next.stateRevision = { revision: revision.revision, owner: revision.owner };
+  for (const agent of AGENTS) {
+    const revision = maybe.stateRevision?.[agent];
+    if (revision && Number.isSafeInteger(revision.revision) && revision.revision >= 0 &&
+        (revision.owner === "app" || revision.owner === "terminal" || revision.owner === "feishu")) {
+      next.stateRevision = { ...next.stateRevision, [agent]: { revision: revision.revision, owner: revision.owner } };
+    }
   }
 
   return next;

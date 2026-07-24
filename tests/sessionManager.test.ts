@@ -557,11 +557,13 @@ describe("SessionManager", () => {
     await harness.manager.handleMessage(harness.message("chat-a", "second", "m2"));
     await harness.emit({ type: "text", threadId: "thread-new", turnId: "turn-thread-new", text: "cancelled text" });
     await harness.manager.handleMessage(harness.message("chat-a", "/cancel", "m3"));
+    await harness.emit({ type: "text", threadId: "thread-new", turnId: "turn-thread-new", text: "late cancelled text" });
 
     await harness.emit({ type: "completed", threadId: "thread-new", turnId: "turn-thread-new" });
 
     expect(vi.mocked(harness.codex.startTurn).mock.calls.map(([options]) => options.prompt)).toEqual(["first"]);
     expect(harness.messenger.sendText).not.toHaveBeenCalledWith("chat-a", "cancelled text");
+    expect(harness.messenger.sendText).not.toHaveBeenCalledWith("chat-a", "late cancelled text");
   });
 
   it("serializes a terminal event racing with the next message", async () => {

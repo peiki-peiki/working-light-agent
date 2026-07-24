@@ -58,7 +58,7 @@ interface AppStateStorePort {
     expectedRevision: number,
     owner: "feishu"
   ): Promise<AppState | undefined>;
-  getStateRevision(): Promise<StateRevision>;
+  getStateRevision(agent: "codex"): Promise<StateRevision>;
 }
 
 interface SecretStorePort {
@@ -263,7 +263,6 @@ export class IntegrationService {
     }
 
     const generation = ++this.lifecycleGeneration;
-    const managedStateBaseline = await this.dependencies.appStore.getStateRevision();
     const codex = this.dependencies.createCodexClient(current.codex);
     const feishu = this.dependencies.createFeishuClient();
     const subscriptions: Unsubscribe[] = [];
@@ -280,7 +279,7 @@ export class IntegrationService {
         codex,
         messenger: feishu,
         store: this.createValidatedSessionStore(),
-        stateSink: this.createManagedStateSink(managedStateEpoch, managedStateBaseline.revision),
+        stateSink: this.createManagedStateSink(managedStateEpoch),
         ...(current.codex.model ? { model: current.codex.model } : {}),
         reasoningEffort: current.codex.reasoningEffort
       });
@@ -346,15 +345,21 @@ export class IntegrationService {
     };
   }
 
-  private createManagedStateSink(epoch: number, initialRevision: number): ManagedStateSink {
-    let expectedRevision = initialRevision;
+  private createManagedStateSink(epoch: number): ManagedStateSink {
+    let expectedRevision: number | undefined;
+    let invalidated = false;
     return {
       setCodexState: async (state, message, ownership) => {
         const lifecycle = this.lifecycleGeneration;
         const operation = this.managedStateQueue.then(async () => {
           if (ownership.owner !== "feishu" || epoch !== this.activeManagedStateEpoch ||
               lifecycle !== this.lifecycleGeneration || ownership.generation < this.managedStateGeneration) return false;
-          this.managedStateGeneration = ownership.generation;
+          if (ownership.generation > this.managedStateGeneration) {
+            this.managedStateGeneration = ownership.generation;
+            expectedRevision = (await this.dependencies.appStore.getStateRevision("codex")).revision;
+            invalidated = false;
+          }
+          if (expectedRevision === undefined || invalidated) return false;
           const applied = await this.dependencies.appStore.conditionalUpdateAgentState(
             "codex",
             state,
@@ -362,11 +367,17 @@ export class IntegrationService {
             expectedRevision,
             "feishu"
           );
-          if (!applied?.stateRevision) return false;
-          expectedRevision = applied.stateRevision.revision;
-          const current = await this.dependencies.appStore.getStateRevision();
-          return epoch === this.activeManagedStateEpoch && lifecycle === this.lifecycleGeneration &&
+          const appliedRevision = applied?.stateRevision?.codex;
+          if (!appliedRevision) {
+            invalidated = true;
+            return false;
+          }
+          expectedRevision = appliedRevision.revision;
+          const current = await this.dependencies.appStore.getStateRevision("codex");
+          const ownsState = epoch === this.activeManagedStateEpoch && lifecycle === this.lifecycleGeneration &&
             current.revision === expectedRevision && current.owner === "feishu";
+          if (!ownsState) invalidated = true;
+          return ownsState;
         });
         this.managedStateQueue = operation.then(() => undefined, () => undefined);
         return operation;

@@ -92,10 +92,13 @@ function createHarness(
     }),
     markMessageSeen: vi.fn()
   };
-  let stateRevision = { revision: 0, owner: undefined as "app" | "terminal" | "feishu" | undefined };
+  const stateRevisions = {
+    codex: { revision: 0, owner: undefined as "app" | "terminal" | "feishu" | undefined },
+    claude: { revision: 0, owner: undefined as "app" | "terminal" | "feishu" | undefined }
+  };
   const appStore = {
     updateAgentState: vi.fn(async (_agent: "codex", _state: AgentState, _message?: string) => undefined),
-    getStateRevision: vi.fn(async () => ({ ...stateRevision })),
+    getStateRevision: vi.fn(async (agent: "codex" | "claude") => ({ ...stateRevisions[agent] })),
     conditionalUpdateAgentState: vi.fn(async (
       agent: "codex",
       state: AgentState,
@@ -103,12 +106,12 @@ function createHarness(
       expectedRevision: number,
       owner: "feishu"
     ) => {
-      if (expectedRevision !== stateRevision.revision) return undefined;
+      if (expectedRevision !== stateRevisions[agent].revision) return undefined;
       await appStore.updateAgentState(agent, state, message);
-      stateRevision = { revision: stateRevision.revision + 1, owner };
+      stateRevisions[agent] = { revision: stateRevisions[agent].revision + 1, owner };
       const next = createDefaultState();
       next.agents.codex = { state, message, updatedAt: 100 };
-      next.stateRevision = { ...stateRevision };
+      next.stateRevision = { [agent]: { ...stateRevisions[agent] } };
       return next;
     })
   };
@@ -564,7 +567,7 @@ describe("IntegrationService", () => {
     const entered = deferred();
     const release = deferred();
     const delayedStore: IntegrationServiceDependencies["appStore"] = {
-      getStateRevision: () => serviceStore.getStateRevision(),
+      getStateRevision: (agent) => serviceStore.getStateRevision(agent),
       conditionalUpdateAgentState: async (...args) => {
         entered.resolve();
         await release.promise;
@@ -595,6 +598,51 @@ describe("IntegrationService", () => {
       });
     } finally {
       release.resolve();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a new managed generation reclaim Codex after terminal invalidates the current generation", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-light-managed-generation-"));
+    const paths = {
+      dataDir: tempDir,
+      stateFile: path.join(tempDir, "state.json"),
+      preferencesFile: path.join(tempDir, "preferences.json"),
+      commandFile: path.join(tempDir, "command.json"),
+      integrationPreferencesFile: path.join(tempDir, "integration-preferences.json"),
+      chatBindingsFile: path.join(tempDir, "chat-bindings.json"),
+      integrationRuntimeFile: path.join(tempDir, "integration-runtime.json")
+    };
+    const serviceStore = createStore(paths);
+    const terminalStore = createStore(paths);
+    const harness = createHarness({
+      enabled: true,
+      appId: "cli_0123456789abcdef",
+      encryptedAppSecret: "encrypted:secret"
+    }, serviceStore);
+
+    try {
+      await harness.service.start();
+      await harness.stateSink?.setCodexState("working", "generation one", { owner: "feishu", generation: 1 });
+      await terminalStore.updateAgentState("codex", "error", "terminal hook", "terminal");
+
+      await expect(harness.stateSink?.setCodexState(
+        "done",
+        "stale generation one",
+        { owner: "feishu", generation: 1 }
+      )).resolves.toBe(false);
+      expect((await serviceStore.readState()).agents.codex.state).toBe("error");
+
+      await expect(harness.stateSink?.setCodexState(
+        "working",
+        "generation two",
+        { owner: "feishu", generation: 2 }
+      )).resolves.toBe(true);
+      expect((await serviceStore.readState()).agents.codex).toMatchObject({
+        state: "working",
+        message: "generation two"
+      });
+    } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });

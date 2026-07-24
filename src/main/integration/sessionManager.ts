@@ -148,7 +148,7 @@ export class SessionManager {
       const session = this.sessions.get(target.chatId);
       if (!session?.active || session.generation !== target.generation || !this.matchesEvent(session, event)) return;
       if (event.type === "text") {
-        session.active.textBuffer += event.text;
+        if (!session.active.cancelRequested) session.active.textBuffer += event.text;
         return;
       }
       if (event.type === "approval") {
